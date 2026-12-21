@@ -1,4 +1,5 @@
 /target
+/src-tauri/target/
 /.env
 /config/.env
 /state/
