@@ -1,0 +1,24 @@
+{
+  "groups": [
+    {
+      "id": "daily",
+      "trend_ref": "daily",
+      "enabled": true,
+      "members": [
+        { "period": "5m", "enabled": true },
+        { "period": "30m", "enabled": true },
+        { "period": "1h", "enabled": true },
+        { "period": "2h", "enabled": true }
+      ]
+    },
+    {
+      "id": "weekly",
+      "trend_ref": "weekly",
+      "enabled": true,
+      "members": [
+        { "period": "4h", "enabled": true },
+        { "period": "daily", "enabled": true }
+      ]
+    }
+  ]
+}

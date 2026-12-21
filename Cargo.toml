@@ -1,0 +1,35 @@
+[package]
+name = "ibkr-alert"
+version = "0.1.0"
+edition = "2021"
+description = "IBKR CD buy alert: read-only market data -> signal -> Discord (no orders)"
+
+[lib]
+name = "ibkr_alert_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ibkr-alert"
+path = "src/main.rs"
+
+[dependencies]
+# ibapi 6.2.0 exact-pinned (docs/ibkr-kb/08 §1): v2->v6 was a rewrite, enums/methods
+# changed between minors. Default features = async/Tokio; blocking needs `sync`.
+ibapi = "=6.2.0"
+
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+reqwest = { version = "0.12", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+time = "0.3"
+dotenvy = "0.15"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 2

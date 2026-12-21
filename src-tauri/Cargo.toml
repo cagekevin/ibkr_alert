@@ -1,0 +1,16 @@
+[package]
+name = "ibkr-alert-app"
+version = "0.1.0"
+description = "IBKR Alert desktop app"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# 复用根 crate 的引擎逻辑（cd/pivot/bars/signal/ibkr/notify/state/scheduler/api），零分叉。
+ibkr-alert = { path = ".." }
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

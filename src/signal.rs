@@ -1,0 +1,246 @@
+//! 信号组合 + 周期分组映射。Owner：`src/signal.rs`（AGENTS.md §五）。
+//!
+//! 把 `cd.rs`（CD buy）与 `pivot.rs`（趋势）的结果组合成「趋势在 AND CD buy」。
+//! 只组合，不重写公式、不推送。周期分组与趋势参照唯一从 `config/periods.json` 读，
+//! 不硬编码——用户可配置组、两级开关（整组 / 组内成员）。
+//!
+//! 定义：`docs/PRD.md` §4.2/§4.3；验证：`agents/公式移植师.md`。
+
+use anyhow::{anyhow, Result};
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+
+use crate::cd::CdFrame;
+use crate::pivot::{Pivot, Trend};
+
+// ---------- 可配置分组（config/periods.json） ----------
+
+/// 组内一个信号周期及其开关。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Member {
+    pub period: String,
+    pub enabled: bool,
+}
+
+/// 一组：共享一个趋势参照周期，组内成员各自独立开关。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Group {
+    pub id: String,
+    /// 该组的趋势参照周期（可配置任意周期，含未来的 30m 作趋势）。
+    pub trend_ref: String,
+    /// 整组开关。false → 组内全部成员都不出信号、不拉趋势。
+    pub enabled: bool,
+    pub members: Vec<Member>,
+}
+
+/// 全部周期配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeriodConfig {
+    pub groups: Vec<Group>,
+}
+
+impl PeriodConfig {
+    /// 从 config/periods.json 加载。文件不存在/损坏 → 报错，不静默用默认（诚实优先）。
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow!("read {}: {e}", path.display()))?;
+        let cfg: Self = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("parse {}: {e}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// 原子写回配置文件：临时文件（带 pid）→ fsync → rename（AGENTS.md §六.6）。
+    /// 写前先 validate，非法配置不落盘。
+    pub fn save(&self, path: &std::path::Path) -> Result<()> {
+        self.validate()?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// 校验：组 id 唯一、trend_ref 非空、成员周期不重复；违规报错不静默。
+    /// POST 配置接口用同一个校验，保证前端写的和本地改的守同一套规则（不产生第二套口径）。
+    pub fn validate(&self) -> Result<()> {
+        let mut ids = std::collections::HashSet::new();
+        for g in &self.groups {
+            if !ids.insert(g.id.as_str()) {
+                return Err(anyhow!("duplicate group id: {}", g.id));
+            }
+            if g.trend_ref.trim().is_empty() {
+                return Err(anyhow!("group {} has empty trend_ref", g.id));
+            }
+            let mut periods = std::collections::HashSet::new();
+            for m in &g.members {
+                if !periods.insert(m.period.as_str()) {
+                    return Err(anyhow!("group {} duplicate member: {}", g.id, m.period));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 本组是否活跃（整组开 且 至少一个成员开）。
+    pub fn group_active(&self, group: &Group) -> bool {
+        group.enabled && group.members.iter().any(|m| m.enabled)
+    }
+
+    /// 活跃组需要拉数的所有周期（去重）：成员的 period + 组的 trend_ref。
+    /// 关掉的成员不拉、整组关的不拉；但组活跃时 trend_ref 必拉（即使它自己不出信号）。
+    pub fn required_periods(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for g in &self.groups {
+            if !self.group_active(g) {
+                continue;
+            }
+            for m in &g.members {
+                if m.enabled && !out.contains(&m.period) {
+                    out.push(m.period.clone());
+                }
+            }
+            if !out.contains(&g.trend_ref) {
+                out.push(g.trend_ref.clone());
+            }
+        }
+        out
+    }
+
+    /// 查找某成员周期所属组（用于取 trend_ref）；找不到返回 None（该周期未配置）。
+    pub fn group_for_member(&self, period: &str) -> Option<&Group> {
+        self.groups.iter().find(|g| {
+            g.enabled && g.members.iter().any(|m| m.period == period && m.enabled)
+        })
+    }
+}
+
+/// 把信号 bar 的 ET 日期映射到趋势参照序列的 as_of 下标，再判趋势。
+///
+/// 取趋势序列中 `date <= signal_date` 的最后一根作为考察点，只认 `confirm_i <= as_of`
+/// 的 pivot，无未来函数。信号日期早于第一根趋势 bar → `Unknown`（报缺，不猜）。
+pub fn trend_for_signal_date(
+    pivots: &[Pivot],
+    trend_dates: &[NaiveDate],
+    signal_date: NaiveDate,
+) -> Trend {
+    if trend_dates.is_empty() || signal_date < trend_dates[0] {
+        return Trend::Unknown;
+    }
+    let as_of = trend_dates
+        .iter()
+        .rposition(|d| *d <= signal_date)
+        .unwrap_or(0);
+    crate::pivot::trend_at(pivots, as_of)
+}
+
+/// 一条命中信号（推送的最小输入）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Signal {
+    pub ticker: String,
+    pub period: String,
+    /// 信号 bar 的展示时间串（北京时间，push 文案与前端用）。
+    pub signal_time: String,
+    /// 该票在趋势列表期间的 CD buy 计数（移除列表后重置为 1）。
+    pub nth: u32,
+    /// DIF 前一根 / 当前根（展示「|DIF| 缩小」用；首根没有前一根则为 None）。
+    pub dif_prev: Option<f64>,
+    pub dif_cur: Option<f64>,
+}
+
+/// 在某一根 bar 上判定信号：趋势在 AND CD buy。
+///
+/// `trend` 已由调用方用该组的 trend_ref 算出（跨周期对齐见 `trend_for_signal_date`）。
+/// `as_of` 是本周期 bar 的下标，`cd[as_of].buy` 用已收盘 bar。
+pub fn signal_at(
+    ticker: &str,
+    period: &str,
+    as_of: usize,
+    cd: &[CdFrame],
+    trend: Trend,
+) -> Option<Signal> {
+    let frame = cd.get(as_of)?;
+    if trend == Trend::Up && frame.buy {
+        let dif_cur = Some(frame.d);
+        let dif_prev = if as_of > 0 { Some(cd[as_of - 1].d) } else { None };
+        Some(Signal {
+            ticker: ticker.to_string(),
+            period: period.to_string(),
+            signal_time: String::new(),
+            nth: 0,
+            dif_prev,
+            dif_cur,
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> PeriodConfig {
+        PeriodConfig {
+            groups: vec![
+                Group {
+                    id: "daily".into(), trend_ref: "daily".into(), enabled: true,
+                    members: vec![
+                        Member { period: "30m".into(), enabled: true },
+                        Member { period: "1h".into(), enabled: false },
+                    ],
+                },
+                Group {
+                    id: "weekly".into(), trend_ref: "weekly".into(), enabled: false,
+                    members: vec![Member { period: "4h".into(), enabled: true }],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn two_level_switch() {
+        let c = cfg();
+        // 整组关 → 4h 不活跃
+        assert!(c.group_for_member("4h").is_none());
+        // 成员关 → 1h 不活跃
+        assert!(c.group_for_member("1h").is_none());
+        // 组开 + 成员开 → 30m 活跃，趋势参照 daily
+        assert_eq!(c.group_for_member("30m").unwrap().trend_ref, "daily");
+    }
+
+    #[test]
+    fn required_periods_dedup_and_exclude_disabled() {
+        let c = cfg();
+        let req = c.required_periods();
+        // 30m 开 + daily 趋势（含）；1h 关（不含）；weekly 组整组关（4h/weekly 都不含）
+        assert_eq!(req, vec!["30m", "daily"]);
+    }
+
+    #[test]
+    fn duplicate_group_id_rejected() {
+        let mut c = cfg();
+        c.groups[1].id = "daily".into();
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn trend_alignment_uses_only_confirmed_pivots() {
+        use crate::pivot::PivotKind;
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let p = |kind, price, confirm_i| Pivot { index: 0, kind, price, confirm_i };
+        let pivots = vec![
+            p(PivotKind::Low, 10.0, 0), p(PivotKind::High, 20.0, 1),
+            p(PivotKind::Low, 11.0, 2), p(PivotKind::High, 22.0, 3),
+        ];
+        let dates = vec![d(2026, 12, 18), d(2026, 12, 19), d(2026, 12, 20), d(2026, 12, 21)];
+        assert_eq!(trend_for_signal_date(&pivots, &dates, d(2026, 12, 20)), Trend::Unknown);
+        assert_eq!(trend_for_signal_date(&pivots, &dates, d(2026, 12, 21)), Trend::Up);
+        assert_eq!(trend_for_signal_date(&pivots, &dates, d(2026, 12, 17)), Trend::Unknown);
+    }
+}

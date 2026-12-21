@@ -1,0 +1,11 @@
+/Users/kevin/Documents/Project/ibkr_alert/src-tauri/target/release/deps/tauri_build-62743b209b4dc2c9.d: /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/lib.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/acl.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/manifest.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/mobile.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/windows-app-manifest.xml
+
+/Users/kevin/Documents/Project/ibkr_alert/src-tauri/target/release/deps/libtauri_build-62743b209b4dc2c9.rlib: /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/lib.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/acl.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/manifest.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/mobile.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/windows-app-manifest.xml
+
+/Users/kevin/Documents/Project/ibkr_alert/src-tauri/target/release/deps/libtauri_build-62743b209b4dc2c9.rmeta: /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/lib.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/acl.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/manifest.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/mobile.rs /Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/windows-app-manifest.xml
+
+/Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/lib.rs:
+/Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/acl.rs:
+/Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/manifest.rs:
+/Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/mobile.rs:
+/Users/kevin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-build-2.8.1/src/windows-app-manifest.xml:
