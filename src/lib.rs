@@ -7,7 +7,9 @@
 pub mod api;
 pub mod bars;
 pub mod cd;
+pub mod config;
 pub mod ibkr;
+pub mod logging;
 pub mod notify;
 pub mod pivot;
 pub mod scheduler;
@@ -29,64 +31,21 @@ fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+// 对外 re-export：Tauri/CLI 入口沿用这些名字，实现唯一落在 config.rs。
+pub use config::{read_session_mode, read_watchlist, write_session_mode};
+
+/// 启动固定配置（不热更）：网关、Discord 凭据、state 路径、告警阈值、指标库。
+/// 所有「改文件下一轮生效」的配置统一归 `config::HotConfig`。
 struct AppConfig {
     ibkr: ibkr::Config,
     discord_token: String,
     discord_channel: String,
     retention_days: i64,
     state_path: PathBuf,
-    session_mode: ibkr::SessionMode,
-    /// 人工标记「不支持夜盘」的标的（档3 下跳过隔夜拉取）。
-    overnight_disabled: std::collections::HashSet<String>,
     /// 连续推送失败告警阈值（PRD FR-5）。
     fail_alert_n: u32,
-    /// 每票提醒配置（唯一真相源 config/alerts.json）。
-    alerts: api::Alerts,
     /// 指标库（唯一真相源 signal.rs::builtin_indicators）。
     indicators: signal::IndicatorConfig,
-}
-
-/// 从 config/.env 读 SESSION_MODE（不经进程 env 快照，支持运行时切换）。
-pub fn read_session_mode() -> Result<ibkr::SessionMode> {
-    let text = std::fs::read_to_string("config/.env")
-        .map_err(|e| anyhow!("read config/.env: {e}"))?;
-    let raw = text
-        .lines()
-        .find_map(|l| {
-            let l = l.trim();
-            l.strip_prefix("SESSION_MODE=").map(|v| v.trim().to_string())
-        })
-        .unwrap_or_else(|| "regular".into());
-    ibkr::SessionMode::parse(&raw)
-        .ok_or_else(|| anyhow!("bad SESSION_MODE '{raw}' (use regular/extended/full)"))
-}
-
-/// 写 SESSION_MODE 到 config/.env：只替换那一行，其它配置不动。原子写。
-pub fn write_session_mode(mode: ibkr::SessionMode) -> Result<()> {
-    write_session_mode_to(std::path::Path::new("config/.env"), mode)
-}
-
-/// 实际写实现（可测：传临时路径）。
-fn write_session_mode_to(path: &std::path::Path, mode: ibkr::SessionMode) -> Result<()> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut out = Vec::new();
-    let mut replaced = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("SESSION_MODE=") {
-            out.push(format!("SESSION_MODE={}", mode.as_str()));
-            replaced = true;
-        } else {
-            out.push(line.to_string());
-        }
-    }
-    if !replaced {
-        out.push(format!("SESSION_MODE={}", mode.as_str()));
-    }
-    out.push(String::new());
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, out.join("\n"))?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 fn load_config() -> Result<AppConfig> {
@@ -95,49 +54,19 @@ fn load_config() -> Result<AppConfig> {
     let port: u16 = env_or("IBKR_PORT", "4002")
         .parse()
         .map_err(|e| anyhow!("bad IBKR_PORT: {e}"))?;
-    let discord_token = env_or("DISCORD_TOKEN", "");
-    let discord_channel = env_or("DISCORD_CHANNEL_ID", "");
-    let session_mode = read_session_mode()?;
     Ok(AppConfig {
         ibkr: ibkr::Config {
             host: env_or("IBKR_HOST", "127.0.0.1"),
             port,
             client_id: env_or("IBKR_CLIENT_ID", "7").parse().unwrap_or(7),
         },
-        discord_token,
-        discord_channel,
+        discord_token: env_or("DISCORD_TOKEN", ""),
+        discord_channel: env_or("DISCORD_CHANNEL_ID", ""),
         retention_days: env_or("STATE_RETENTION_DAYS", "7").parse().unwrap_or(7),
         state_path: PathBuf::from("data/state.json"),
-        session_mode,
-        overnight_disabled: read_overnight_disabled("config/overnight_disabled.txt"),
         fail_alert_n: env_or("DISCORD_FAIL_ALERT_N", "3").parse().unwrap_or(3),
-        alerts: api::read_alerts(std::path::Path::new("config/alerts.json")),
         indicators: signal::builtin_indicators(),
     })
-}
-
-/// 读人工标记的「不支持夜盘」清单。文件不存在 = 空集合（都当支持，拉不到再报缺）。
-/// 纯配置：一行一个 ticker，# 注释与空行忽略。
-fn read_overnight_disabled(path: &str) -> std::collections::HashSet<String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => return std::collections::HashSet::new(),
-    };
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| l.to_ascii_uppercase())
-        .collect()
-}
-
-pub fn read_watchlist(path: &str) -> Result<Vec<String>> {
-    let text = std::fs::read_to_string(path).map_err(|e| anyhow!("read watchlist {path}: {e}"))?;
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_string)
-        .collect())
 }
 
 /// replay 单周期扫描：从 test_vectors 读向量 → 公式 → 对齐 → 信号 → 去重。
@@ -257,7 +186,7 @@ pub async fn run_resident(
     mark: bool,
     config_path: &str,
 ) -> Result<()> {
-    let mut cfg = load_config()?;
+    let cfg = load_config()?;
     let mut st = state::State::load(&cfg.state_path)?;
     st.prune(Utc::now(), cfg.retention_days);
     // 启动时把 state.json 全部已推历史重建进快照，前端命中/推送记录展示真实全量而非仅本次运行。
@@ -267,13 +196,8 @@ pub async fn run_resident(
         return Err(anyhow!("DISCORD_TOKEN / DISCORD_CHANNEL_ID not set (see config/.env.example)"));
     }
     let _guard = single_instance_guard()?;
-    let pcfg = signal::PeriodConfig::load(std::path::Path::new(config_path))?;
-    let mut tickers = read_watchlist("config/watchlist.txt")?;
-    {
-        let mut s = shared.write().unwrap();
-        s.watchlist = tickers.clone();
-    }
-    info!(groups = pcfg.groups.len(), tickers = tickers.len(), "period config loaded");
+    let paths = config::ConfigPaths::new(config_path);
+    let mut hot = config::HotConfig::load(&paths)?;
 
     let (client, notices) = ibkr::connect(&cfg.ibkr).await?;
     ibkr::wait_ready(&client).await?;
@@ -281,56 +205,34 @@ pub async fn run_resident(
         let mut s = shared.write().unwrap();
         s.conn_state = "connected".into();
         s.local_time = api::bj_now_string();
-        s.alerts = cfg.alerts.clone();
         s.indicators = cfg.indicators.clone();
     }
-    info!(address = cfg.ibkr.address(), mode = cfg.session_mode.as_str(), "connected to IBKR");
+    info!(address = cfg.ibkr.address(), mode = hot.session_mode.as_str(), "connected to IBKR");
 
     let notifier = Notifier::with_threshold(&cfg.discord_token, &cfg.discord_channel, cfg.fail_alert_n);
     let notice_rx = scheduler::spawn_notice_pump(notices);
     let mut sched = scheduler::Scheduler::new(
         notice_rx,
         shared.clone(),
-        cfg.session_mode == ibkr::SessionMode::FullSession,
+        hot.session_mode == ibkr::SessionMode::FullSession,
     );
+    // 启动首次统一应用 5 项配置到展示层/调度器。
+    config::apply_hot(&hot, None, &shared, &mut sched);
 
     loop {
-        // 档位热切换：每轮从 .env 重载 SESSION_MODE，切完下一轮拉数/过滤/夜盘窗口全用新档。
-        match read_session_mode() {
-            Ok(mode) if mode != cfg.session_mode => {
-                info!(from = cfg.session_mode.as_str(), to = mode.as_str(), "session mode switched");
-                cfg.session_mode = mode;
-                sched.set_full_session(mode == ibkr::SessionMode::FullSession);
-                let mut s = shared.write().unwrap();
-                s.session_mode = mode.as_str().into();
+        // 热更新唯一入口：一轮读一次 5 份配置，产出一份冻结快照；
+        // 读失败保留上一份（不半更新），成功则统一 diff + 应用到展示层/调度器。
+        // 触发（sched.tick）与物化/判定（run_scan）共用 hot 这一份快照。
+        match config::HotConfig::load(&paths) {
+            Ok(fresh) => {
+                if fresh != hot {
+                    config::apply_hot(&fresh, Some(&hot), &shared, &mut sched);
+                    hot = fresh;
+                }
             }
-            Err(e) => warn!("reload SESSION_MODE failed: {e} (keeping current)"),
-            _ => {}
+            Err(e) => warn!("reload runtime config failed: {e} (keeping previous snapshot)"),
         }
-        // 提醒配置 + 标的清单每轮重载：前端增删/勾选后下一轮生效，文件是唯一真相源。
-        {
-            let a = api::read_alerts(std::path::Path::new("config/alerts.json"));
-            if a != cfg.alerts {
-                cfg.alerts = a;
-                let mut s = shared.write().unwrap();
-                s.alerts = cfg.alerts.clone();
-            }
-            let w = api::read_watchlist(std::path::Path::new("config/watchlist.txt"));
-            if w != tickers {
-                info!(n = w.len(), "watchlist reloaded");
-                tickers = w.clone();
-                let mut s = shared.write().unwrap();
-                s.watchlist = w;
-            }
-        }
-        // periods.json 一轮只读一次，与 alerts/tickers/session_mode 一起在 tick 前冻结；
-        // 触发（sched.tick）与物化/判定（run_scan）共用这一份快照。
-        let pcfg = signal::PeriodConfig::load(std::path::Path::new(config_path))
-            .unwrap_or_else(|e| {
-                warn!("reload periods.json failed: {e} (keeping previous snapshot)");
-                pcfg.clone()
-            });
-        match sched.tick(&pcfg).await {
+        match sched.tick(&hot.periods).await {
             scheduler::Tick::Shutdown => {
                 info!("shutdown signal received, stopping resident loop");
                 break;
@@ -338,24 +240,26 @@ pub async fn run_resident(
             scheduler::Tick::Idle => continue,
             scheduler::Tick::Scan { groups } => {
                 let mut ctx = ScanCtx {
-                    pcfg: &pcfg, tickers: &tickers, client: &client, cfg: &cfg,
+                    pcfg: &hot.periods, tickers: &hot.watchlist, hot: &hot,
+                    client: &client, cfg: &cfg,
                     st: &mut st, notifier: &notifier, push, mark, shared: &shared,
                 };
-                let seen = run_scan(&groups, &mut ctx).await?;
-                sched.note_bars(&seen);
+                let outcome = run_scan(&groups, &mut ctx).await?;
+                sched.note_scan(&outcome.seen, &outcome.attempted);
             }
             scheduler::Tick::Reconnect => {
-                let groups: Vec<String> = pcfg.groups.iter()
-                    .filter(|g| pcfg.group_active(g))
+                let groups: Vec<String> = hot.periods.groups.iter()
+                    .filter(|g| hot.periods.group_active(g))
                     .map(|g| g.id.clone())
                     .collect();
                 info!("backfill: rescanning all active groups (dedup via state)");
                 let mut ctx = ScanCtx {
-                    pcfg: &pcfg, tickers: &tickers, client: &client, cfg: &cfg,
+                    pcfg: &hot.periods, tickers: &hot.watchlist, hot: &hot,
+                    client: &client, cfg: &cfg,
                     st: &mut st, notifier: &notifier, push, mark, shared: &shared,
                 };
-                let seen = run_scan(&groups, &mut ctx).await?;
-                sched.note_bars(&seen);
+                let outcome = run_scan(&groups, &mut ctx).await?;
+                sched.note_scan(&outcome.seen, &outcome.attempted);
             }
         }
         {
@@ -543,38 +447,6 @@ mod config_tests {
     use super::*;
 
     #[test]
-    fn overnight_disabled_parses_tickers_and_ignores_comments() {
-        let path = std::env::temp_dir().join("ibkr_overnight_disabled_test.txt");
-        std::fs::write(&path, "# comment\nTSLA\nbaba\n\n  aapl  \n").unwrap();
-        let set = read_overnight_disabled(path.to_str().unwrap());
-        assert!(set.contains("TSLA"));
-        assert!(set.contains("BABA")); // 转大写
-        assert!(set.contains("AAPL")); // trim
-        assert_eq!(set.len(), 3);
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn overnight_disabled_missing_file_is_empty() {
-        let set = read_overnight_disabled("/nonexistent/overnight_disabled.txt");
-        assert!(set.is_empty());
-    }
-
-    #[test]
-    fn write_session_mode_replaces_only_that_line() {
-        use ibkr::SessionMode;
-        let path = std::env::temp_dir().join("ibkr_session_mode_test.env");
-        std::fs::write(&path, "IBKR_PORT=4002\nSESSION_MODE=regular\nRUST_LOG=info\n").unwrap();
-        write_session_mode_to(&path, SessionMode::FullSession).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("SESSION_MODE=full"));
-        assert!(text.contains("IBKR_PORT=4002"));
-        assert!(text.contains("RUST_LOG=info"));
-        assert_eq!(text.lines().filter(|l| l.starts_with("SESSION_MODE=")).count(), 1);
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
     fn bars_table_from_rows_dedups_and_stores_two_states() {
         use ibkr::SessionMode;
         let row = |t: &str, p: &str, v: BarsValue| (t.into(), p.into(), v);
@@ -638,7 +510,7 @@ async fn fetch_live_bars(
     ticker: &str,
     period: &str,
     client: &ibapi::Client,
-    cfg: &AppConfig,
+    hot: &config::HotConfig,
     shared: &Arc<std::sync::RwLock<api::Snapshot>>,
 ) -> Result<Vec<Bar>> {
     let resolved = match ibkr::resolve_contract(client, ticker).await {
@@ -673,7 +545,7 @@ async fn fetch_live_bars(
     }
     let contract = ibkr::query_contract_for_resolved(&resolved);
     let days = ibkr::warmup_days(period).ok_or_else(|| anyhow!("no warmup_days for {period}"))?;
-    let mut data = match ibkr::fetch_history(client, &contract, period, days, cfg.session_mode, None).await {
+    let mut data = match ibkr::fetch_history(client, &contract, period, days, hot.session_mode, None).await {
         Ok(d) => d,
         Err(e) => {
             let label = match &e {
@@ -688,13 +560,13 @@ async fn fetch_live_bars(
     api::add_pacing(shared, 1);
     // 档3：默认窗口不含隔夜段（N48），显式 between 拉昨夜窗口合并（N48b）。
     // 只对 bar size ≤4h 的周期拉（日/周 bar 本身不含隔夜细节）。
-    let overnight_disabled = cfg.overnight_disabled.contains(&ticker.to_ascii_uppercase());
-    if cfg.session_mode == ibkr::SessionMode::FullSession
+    let overnight_disabled = hot.overnight_disabled.contains(&ticker.to_ascii_uppercase());
+    if hot.session_mode == ibkr::SessionMode::FullSession
         && !matches!(period, "daily" | "weekly")
         && !overnight_disabled
     {
         let window = overnight_window_utc(Utc::now());
-        match ibkr::fetch_history(client, &contract, period, days, cfg.session_mode, Some(window)).await {
+        match ibkr::fetch_history(client, &contract, period, days, hot.session_mode, Some(window)).await {
             Ok(night) => {
                 api::add_pacing(shared, 1);
                 merge_bars(&mut data, night);
@@ -703,7 +575,7 @@ async fn fetch_live_bars(
         }
     }
     data.sort_by_key(|b| b.ts_utc.unix_timestamp());
-    let filtered = bars::filter_by_session(&data, cfg.session_mode, New_York);
+    let filtered = bars::filter_by_session(&data, hot.session_mode, New_York);
     // 日线/周线没有夜盘概念；人工标记不支持夜盘的票也不报缺（已知事实，不是数据缺失）。
     // 过滤层按 bar 时段看，不知道周期和人工标记，故这两个判断在调用方做。
     if filtered.night_data_missing && !matches!(period, "daily" | "weekly") && !overnight_disabled {
@@ -773,21 +645,36 @@ impl BarsTable {
     async fn materialize(
         pairs: &[(String, String)],
         client: &ibapi::Client,
-        cfg: &AppConfig,
+        hot: &config::HotConfig,
         shared: &api::SharedSnapshot,
     ) -> Self {
         let mut rows = Vec::with_capacity(pairs.len());
         for (ticker, period) in pairs {
-            let value = match fetch_live_bars(ticker, period, client, cfg, shared).await {
-                Ok(v) => BarsValue::Ready(v),
+            let started = std::time::Instant::now();
+            let value = match fetch_live_bars(ticker, period, client, hot, shared).await {
+                Ok(v) => {
+                    let last_ts = v.last().map(|b| b.ts_utc.unix_timestamp());
+                    info!(
+                        ticker, period,
+                        bars = v.len(),
+                        latest_bar_ts = ?last_ts,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "bars fetched"
+                    );
+                    BarsValue::Ready(v)
+                }
                 Err(e) => {
-                    warn!(ticker, period, "bars fetch failed: {e}");
+                    warn!(
+                        ticker, period,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "bars fetch failed: {e}"
+                    );
                     BarsValue::Failed
                 }
             };
             rows.push((ticker.clone(), period.clone(), value));
         }
-        Self::from_rows(cfg.session_mode, rows)
+        Self::from_rows(hot.session_mode, rows)
     }
 }
 
@@ -796,6 +683,7 @@ impl BarsTable {
 struct ScanCtx<'a> {
     pcfg: &'a signal::PeriodConfig,
     tickers: &'a [String],
+    hot: &'a config::HotConfig,
     client: &'a ibapi::Client,
     cfg: &'a AppConfig,
     st: &'a mut state::State,
@@ -805,19 +693,29 @@ struct ScanCtx<'a> {
     shared: &'a api::SharedSnapshot,
 }
 
+/// 一次扫描的调度回写：seen = 本轮实际拿到的最新已收盘 bar ts（key=ticker|period），
+/// attempted = 本轮尝试拉数的全部 key（含失败的）。调度器据此判「有进展 / 退避」。
+pub struct ScanOutcome {
+    pub seen: scheduler::LastBars,
+    pub attempted: Vec<String>,
+}
+
 /// 一次扫描：物化唯一 Bars 表 → 逐组逐票判定 → 持久化 state。
-/// 返回本轮实际拿到的最新已收盘 bar ts（key=ticker|period），供调度器判「下根已收盘」。
+/// 返回本轮拉数结果供调度器判「有更新 bar / 无进展退避」。
 /// Scan 与 Reconnect 统一入口，只差 fired_groups（到点组 vs 全部 active 组）。
-async fn run_scan(fired_groups: &[String], ctx: &mut ScanCtx<'_>) -> Result<scheduler::LastBars> {
+async fn run_scan(fired_groups: &[String], ctx: &mut ScanCtx<'_>) -> Result<ScanOutcome> {
     let pairs = signal::needed_pairs(
-        ctx.pcfg, &ctx.cfg.indicators, &ctx.cfg.alerts, ctx.tickers, fired_groups,
+        ctx.pcfg, &ctx.cfg.indicators, &ctx.hot.alerts, ctx.tickers, fired_groups,
     );
-    let bars = BarsTable::materialize(&pairs, ctx.client, ctx.cfg, ctx.shared).await;
-    let mut last_bars = scheduler::LastBars::new();
+    let bars = BarsTable::materialize(&pairs, ctx.client, ctx.hot, ctx.shared).await;
+    let mut seen = scheduler::LastBars::new();
+    let mut attempted = Vec::with_capacity(pairs.len());
     for (ticker, period) in &pairs {
-        if let Some(BarsValue::Ready(v)) = bars.get(ticker, period, ctx.cfg.session_mode) {
+        let key = format!("{ticker}|{period}");
+        attempted.push(key.clone());
+        if let Some(BarsValue::Ready(v)) = bars.get(ticker, period, ctx.hot.session_mode) {
             if let Some(last) = v.last() {
-                last_bars.insert(format!("{ticker}|{period}"), last.ts_utc.unix_timestamp());
+                seen.insert(key, last.ts_utc.unix_timestamp());
             }
         }
     }
@@ -833,7 +731,7 @@ async fn run_scan(fired_groups: &[String], ctx: &mut ScanCtx<'_>) -> Result<sche
         }
     }
     persist_state(ctx.cfg, ctx.st, ctx.mark)?;
-    Ok(last_bars)
+    Ok(ScanOutcome { seen, attempted })
 }
 
 /// live 组扫描：纯消费本轮 Bars 表，按规则算公式 → 判定 → 去重推送。
@@ -846,12 +744,13 @@ async fn scan_group_live(
 ) -> Result<usize> {
     let pcfg = ctx.pcfg;
     let cfg = ctx.cfg;
+    let hot = ctx.hot;
     let shared = ctx.shared;
     let notifier = ctx.notifier;
     let (push, mark) = (ctx.push, ctx.mark);
     let st = &mut *ctx.st;
     // 只对本票在这组勾选了提醒的成员判定：与需求层共用 active_periods_for 唯一判据。
-    let active = signal::active_periods_for(pcfg, &cfg.alerts, ticker, group);
+    let active = signal::active_periods_for(pcfg, &hot.alerts, ticker, group);
     if active.is_empty() {
         for m in &group.members {
             clear_bar_status(shared, ticker, &m.period);
@@ -864,7 +763,7 @@ async fn scan_group_live(
     let mut trend_cache: std::collections::BTreeMap<String, (Vec<pivot::Pivot>, Vec<NaiveDate>)> =
         std::collections::BTreeMap::new();
     for tp in &signal::trend_periods(&cfg.indicators) {
-        let Some(BarsValue::Ready(tbars)) = bars.get(ticker, tp, cfg.session_mode) else { continue };
+        let Some(BarsValue::Ready(tbars)) = bars.get(ticker, tp, hot.session_mode) else { continue };
         let tc: Vec<f64> = tbars.iter().map(|b| b.close).collect();
         let th: Vec<f64> = tbars.iter().map(|b| b.high).collect();
         let tl: Vec<f64> = tbars.iter().map(|b| b.low).collect();
@@ -886,7 +785,7 @@ async fn scan_group_live(
     let mut total = 0;
     for period in &active {
         let period = period.as_str();
-        let Some(BarsValue::Ready(mbars)) = bars.get(ticker, period, cfg.session_mode) else { continue };
+        let Some(BarsValue::Ready(mbars)) = bars.get(ticker, period, hot.session_mode) else { continue };
         if mbars.len() < 30 {
             warn!(ticker, period, n = mbars.len(), "warmup insufficient, skip");
             continue;
@@ -899,7 +798,7 @@ async fn scan_group_live(
         let cd = cd::cd_signals(&closes, &highs, &lows).ok_or_else(|| anyhow!("cd length mismatch"))?;
         // 本周期挂的指标（组→周期→[指标id]），从指标库按 id 取；分别出信号。
         let selected: Vec<&signal::Indicator> = {
-            let ids = signal::enabled_indicator_ids(&cfg.alerts, ticker, &group.id, period);
+            let ids = signal::enabled_indicator_ids(&hot.alerts, ticker, &group.id, period);
             cfg.indicators.indicators.iter().filter(|ind| ids.contains(&ind.id)).collect()
         };
 
@@ -930,11 +829,18 @@ async fn scan_group_live(
                     ticker: ticker.into(), period: period.into(),
                     indicator: ind.id.clone(), bar_ts: bar_ts.clone(),
                 };
+                // 命中即留痕（去重前）——事后据此判断信号「何时第一次出现」与「卡在哪一步」。
+                info!(
+                    ticker, period, bar_ts, indicator = ind.id.as_str(),
+                    already_seen = st.seen(&key),
+                    et_date = %date,
+                    "signal hit evaluated"
+                );
                 if st.seen(&key) { continue; }
                 sig.signal_time = api::bj_time(bar.ts_utc.unix_timestamp());
                 sig.nth = st.seen_at.iter().filter(|(k, _)| k.ticker == ticker && k.period == period && k.indicator == ind.id).count() as u32 + 1;
                 // 闹钟总开关：关 = 命中也不推、不写 state（开闹钟后按去重补推）。
-                let alarm_on = cfg.alerts.get(ticker).map(|a| a.alarm).unwrap_or(false);
+                let alarm_on = hot.alerts.get(ticker).map(|a| a.alarm).unwrap_or(false);
                 let sent = if push && alarm_on {
                     match notifier.send(&sig).await {
                         Ok(()) => {

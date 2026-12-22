@@ -24,29 +24,39 @@ ibkr_alert/
 前端联调走 CLI demo：`cargo run -- --demo`（喂假快照起 HTTP API，无窗口）。
 桌面调试走打包脚本产出 `exe/ibkr-alert-app.exe` 后直接运行——与正式运行同一布局、同一判据。
 
-## 打包（Windows 二进制）
+## 打包（两个平台，各一个脚本）
 
-入口唯一：`packaging/build.ps1`。
+| 平台 | 入口 | 产物 |
+|---|---|---|
+| Windows | `packaging/build.ps1` | `exe/ibkr-alert-app.exe`（裸 exe，`--no-bundle`，依赖系统 WebView2） |
+| macOS | `packaging/build.sh` | `exe/IBKR Alert.app`（带图标，双击运行） |
 
 ```powershell
+# Windows
 .\packaging\build.ps1
 ```
+```bash
+# macOS
+./packaging/build.sh
+```
 
-脚本跑 `tauri build --no-bundle`（不产 msi/nsis），把独立 exe 复制到 `exe/ibkr-alert-app.exe`（免安装，依赖系统 WebView2）。
-macOS 仍可用 `cd src-tauri && ../web/node_modules/.bin/tauri build` 产出 `.app` / `.dmg`；图标全套由 `npx tauri icon` 生成（`web/node_modules/@tauri-apps/cli`）。
+两个脚本都先 `npm ci --prefix web`，再在 `src-tauri` 跑 tauri CLI（`web/node_modules/.bin/tauri`），
+最后把产物复制到 `exe/`。图标两套同源：都从 `packaging/网站图标.png` 那只狐狸生成
+（`src-tauri/icons/`，由 `npx tauri icon` 产出）。mac 的 `.app` 内置 `icon.icns`。
 
 ## 目录布局
 
 ```
 <项目根>/
-├── exe/       打包二进制（ibkr-alert-app.exe）
-├── data/      运行时文件统一目录：state.json、contracts.json、.ibkr-alert.lock
-├── config/    稳定配置（watchlist/periods/signals/alerts/overnight_disabled，.env 除外）
+├── exe/       打包产物（Windows: ibkr-alert-app.exe / macOS: IBKR Alert.app）
+├── data/      运行时文件统一目录：state.json、contracts.json、app.log.YYYY-MM-DD
+├── config/    稳定配置（watchlist/periods/alerts/overnight_disabled，.env 除外）
 └── src-tauri/ Tauri 桌面入口（中间产物在 target/）
 ```
 
-启动时 cwd 固定切到项目根，判据唯一：exe 位于 `<项目根>/exe/`，其上一级即项目根；
-不向上探测、不读环境变量、不依赖启动时 cwd。
+启动时 cwd 固定切到项目根。判据唯一（`src-tauri/src/main.rs::project_root`）：
+沿程序路径向上找名为 `exe` 的目录，其父即项目根——Windows 裸 exe 与 macOS `.app`
+（可执行文件埋在 `Contents/MacOS/` 下）都适用；不读环境变量、不依赖启动时 cwd。
 
 ## 前置（运行时）
 

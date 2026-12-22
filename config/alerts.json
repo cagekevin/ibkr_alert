@@ -16,6 +16,9 @@
       "weekly": {
         "2h": [
           "cd_buy"
+        ],
+        "daily": [
+          "cd_buy"
         ]
       }
     }
@@ -31,6 +34,11 @@
           "cd_buy"
         ],
         "5m": [
+          "cd_buy"
+        ]
+      },
+      "weekly": {
+        "daily": [
           "cd_buy"
         ]
       }

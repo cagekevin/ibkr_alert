@@ -3,7 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use ibkr_alert_lib::{api, new_live_snapshot, read_session_mode, read_watchlist, run_resident, signal, write_session_mode};
+use ibkr_alert_lib::{api, logging, new_live_snapshot, read_session_mode, read_watchlist, run_resident, signal, write_session_mode};
 use tauri::Manager;
 use std::path::PathBuf;
 
@@ -100,21 +100,39 @@ fn restart_engine(state: tauri::State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
-/// 打包二进制固定落在 <项目根>/exe/，其上一级即项目根。
-/// 唯一判据：程序所在目录；不向上探测、不读环境变量、不依赖 cwd。
+/// 打包产物固定落在 <项目根>/exe/ 下（Windows 裸 exe / Mac .app），
+/// 其所在 `exe` 目录的上一级即项目根。
+/// 唯一判据：程序路径中名为 `exe` 的目录；不读环境变量、不依赖 cwd。
 fn project_root() -> Result<PathBuf, String> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().and_then(|dir| dir.parent()).map(|p| p.to_path_buf()))
-        .ok_or_else(|| "cannot locate project root from exe path".to_string())
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate current exe path: {e}"))?;
+    let mut dir = exe.parent();
+    while let Some(d) = dir {
+        if d.file_name().and_then(|n| n.to_str()) == Some("exe") {
+            return d.parent()
+                .map(|p| p.to_path_buf())
+                .ok_or_else(|| "exe directory has no parent".to_string());
+        }
+        dir = d.parent();
+    }
+    Err(format!("cannot locate 'exe' directory from exe path: {}", exe.display()))
 }
 
 fn main() {
-    tauri::Builder::default()
+    // 先定位项目根并切 cwd：双击 .app 时 cwd 是只读的 `/`，日志必须写在项目根。
+    // 日志初始化必须在 cwd 切好之后，否则 tracing-appender 建 data/ 会 panic（闪退）。
+    let root = match project_root() {
+        Ok(r) => r,
+        Err(e) => { eprintln!("cannot locate project root: {e}"); return; }
+    };
+    if let Err(e) = std::env::set_current_dir(&root) {
+        eprintln!("set cwd to {}: {e}", root.display());
+        return;
+    }
+    logging::init_logging(&root);
+
+    let result = tauri::Builder::default()
         .setup(|app| {
-            // 切到项目根：让引擎里所有相对路径（config/*、data/*）生效。
-            let root = project_root()?;
-            std::env::set_current_dir(&root).map_err(|e| format!("set cwd to {}: {e}", root.display()))?;
             let config_path = PathBuf::from("config/periods.json");
             let session = std::env::var("SESSION_MODE").unwrap_or_else(|_| "regular".into());
             let tickers = read_watchlist("config/watchlist.txt").unwrap_or_default();
@@ -130,6 +148,8 @@ fn main() {
             get_snapshot, get_periods, set_periods,
             get_session_mode, set_session_mode, set_alerts, set_watchlist, restart_engine,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        eprintln!("tauri run failed: {e}");
+    }
 }

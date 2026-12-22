@@ -184,7 +184,7 @@ cargo run --example diagnose -- QQQ 5m 30       # 指定票 / 周期 / 根数
 | 去重键与 state | `src/state.rs` |
 | 前端数据形状 `Snapshot` + 展示接口 | `src/api.rs`（前端 `web/src/types.ts` 只镜像，不改字段） |
 | 数据口径三档 `SessionMode` | `src/ibkr.rs`（拉数层唯一 owner；时段过滤归 `src/bars.rs`） |
-| 配置（`.env` / `watchlist.txt`） | `config/` |
+| 配置（`.env` / `watchlist.txt` / `alerts.json` / `periods.json` / `overnight_disabled.txt`） | `config/`（目录）；运行时热更唯一 owner `src/config.rs`：`HotConfig` 一份快照、一次读取、`apply_hot` 一处应用，5 项全收口 |
 | 事实底座 | `docs/ibkr-kb/` |
 | 产品需求 / 范围 / 验收 | `docs/PRD.md` |
 
@@ -199,9 +199,11 @@ ibkr_alert/
   web/                   前端工程（Vite+React+Tailwind；node_modules/dist 不进 git）
   test_vectors/          Python 导出的验证样本（待定是否进 git）
   config/                .env（不进 git）、watchlist.txt（进 git）
-  data/                  运行时文件统一目录：state.json、contracts.json（不进 git）
+  data/                  运行时文件统一目录：state.json、contracts.json、app.log.YYYY-MM-DD（不进 git）
+                         （日志落盘 owner：src/logging.rs，CLI/Tauri 两入口共用；按天滚动）
                          （单实例锁由 single-instance crate 管，Windows 命名互斥体 / Linux socket / macOS flock，无锁文件）
-  exe/                   Windows 打包二进制（不进 git，由 packaging/build.ps1 产出）
+  exe/                   打包产物不进 git：Windows ibkr-alert-app.exe（packaging/build.ps1）、
+                         macOS IBKR Alert.app（packaging/build.sh）
   target/                Rust 编译产物（不进 git）
 ```
 

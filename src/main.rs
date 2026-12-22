@@ -4,16 +4,11 @@
 //! 怎么做事读 `AGENTS.md`；运行 SOP 读 `agents/信号工程师.md`。
 
 use anyhow::{anyhow, Result};
-use ibkr_alert_lib::{api, run_resident};
+use ibkr_alert_lib::{api, logging, run_resident};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    logging::init_logging(std::path::Path::new("."));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo = args.iter().any(|a| a == "--demo");

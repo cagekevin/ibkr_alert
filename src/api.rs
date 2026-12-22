@@ -39,7 +39,7 @@ pub fn bj_now_string() -> String {
 
 /// 每票配置：闹钟总开关 + 按组→周期→指标列表的判定矩阵。
 /// 一个交点 (票, 组, 周期, 指标) = 一条判定；「在列表里」即启用，删掉即移除，无开关态。
-#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TickerAlert {
     /// 闹钟开关：命中时是否推 Discord（整票总开关），缺省 false（没点就没色）。
     #[serde(default)]
@@ -60,15 +60,6 @@ pub fn read_alerts(path: &std::path::Path) -> Alerts {
         Err(_) => return Alerts::new(), // 文件不存在 = 默认全关
     };
     serde_json::from_str(&text).unwrap_or_default() // 格式不符 = 空，不猜不造
-}
-
-/// 读 watchlist.txt：一行一个 ticker，# 注释/空行忽略。
-pub fn read_watchlist(path: &std::path::Path) -> Vec<String> {
-    let text = match std::fs::read_to_string(path) { Ok(t) => t, Err(_) => return Vec::new() };
-    text.lines().map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| l.to_ascii_uppercase())
-        .collect()
 }
 
 /// 原子写 watchlist.txt（临时文件带 pid → fsync → rename）。

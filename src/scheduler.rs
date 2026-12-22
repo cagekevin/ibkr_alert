@@ -1,7 +1,9 @@
 //! 常驻调度。Owner：`src/scheduler.rs`（AGENTS.md §五，输出层「何时跑」）。
 //!
-//! 进程手动启动后不退出，每 20 秒 tick 一次，但只在「上次扫到的 bar 已收盘」时才扫该组：
-//! 数据滞后没拿到新 bar → 每 tick 重试（不漏信号）；拿到后到下一根收盘前不扫（省请求）。
+//! 进程手动启动后不退出，每 20 秒 tick 一次，但只在「有更新的已收盘 bar」时才扫该组：
+//! 判据 now >= last + 2×周期（last 这根收盘后，再过一根才有更新的 bar）。
+//! 拿到新 bar → 到下一根收盘前不扫（省请求）；没拿到（数据滞后/失败）→ 退避 BACKOFF_SECS
+//! 再重试，不每 20 秒猛扫（否则 10 分钟数百请求撞 pacing，反而把信号卡晚）。
 //! 不按「周期桶到点」硬等（那会让刚收盘的 bar 因 IBKR 数据滞后连错几轮，晚十几分钟）。
 //! notice 流的 `Gap::Reconnected` / 1101 注入一次全量重扫（回补），靠 state 去重，
 //! 只推没推过的。Gateway 是被动 socket 网关，不提供调度——循环只能在这里。
@@ -24,6 +26,10 @@ use crate::signal::PeriodConfig;
 /// 20 秒间隔不会撞 2s≤5 / 15s 不重复的请求规则。
 const TICK_SECS: u64 = 20;
 
+/// 无进展退避：一次扫描没拿到更新的 bar（数据滞后/拉数失败）后，至少等这么久才重试。
+/// 10 分钟最多 600/180≈3 轮 × 10 个请求 ≈30 个，低于官方 60/10min 上限，不撞 pacing。
+const BACKOFF_SECS: i64 = 180;
+
 /// 交易窗口（ET）。档1/2：04:00–20:00；档3 full 再加隔夜 20:00–03:50。
 /// 周末不触发（周日 20:00 起的隔夜 bar 在周一 00:00–03:50 段由周一窗口覆盖）。
 fn in_scan_window(et: &DateTime<chrono_tz::Tz>, full: bool) -> bool {
@@ -39,15 +45,18 @@ fn in_scan_window(et: &DateTime<chrono_tz::Tz>, full: bool) -> bool {
 /// 各 (票,周期) 上次实际拿到的最新已收盘 bar 的 UTC 秒（由 run_scan 回写）。
 pub type LastBars = std::collections::HashMap<String, i64>;
 
-/// 触发判据（纯函数）：组开 + 成员开 + 票勾了周期 + 该周期「上次拿到的 bar 已收盘」。
-/// 已收盘 = now >= last_bar_ts + 周期秒数；没到就跳过，到了但数据滞后没拿到新 bar
-/// → last_bar 不变 → 下 tick 继续触发，直到拿到为止。从没扫过立即扫一次。
+/// 触发判据（纯函数）：组开 + 成员开 + 票勾了周期 + 该周期「有更新的已收盘 bar」+ 不在退避期。
+/// 有更新 bar = now >= last + 2×周期：last 这根在 last+周期 收盘，再过一根到 last+2×周期
+/// 才有比 last 更新的已收盘 bar；没到就跳过。
+/// 数据滞后没拿到新 bar → last 不变 → 仍满足时间条件，但 note_scan 会写 retry_after 退避，
+/// 期间不再触发，避免每 20 秒猛扫撞 pacing；退避过后重试，不漏信号。从没扫过立即扫一次。
 fn active_groups_due(
     now_sec: i64,
     pcfg: &PeriodConfig,
     alerts: &crate::api::Alerts,
     tickers: &[String],
     last_bars: &LastBars,
+    retry_after: &LastBars,
 ) -> Vec<String> {
     let mut groups: Vec<String> = Vec::new();
     for g in &pcfg.groups {
@@ -59,9 +68,13 @@ fn active_groups_due(
                 if !crate::signal::active_periods_for(pcfg, alerts, t, g).contains(&m.period) {
                     return false;
                 }
-                match last_bars.get(&format!("{}|{}", t, m.period)) {
+                let key = format!("{}|{}", t, m.period);
+                if retry_after.get(&key).is_some_and(|&until| now_sec < until) {
+                    return false; // 退避期，本 tick 不扫
+                }
+                match last_bars.get(&key) {
                     None => true,
-                    Some(&last) => now_sec >= last + mins * 60,
+                    Some(&last) => now_sec >= last + 2 * mins * 60,
                 }
             })
         });
@@ -85,7 +98,7 @@ pub enum Tick {
     Shutdown,
 }
 
-/// 常驻调度器。纯触发判定，不碰配置文件；持有每个 (票,周期) 上次拿到的 bar ts。
+/// 常驻调度器。纯触发判定，不碰配置文件；持有每个 (票,周期) 上次拿到的 bar ts 与退避截止。
 /// 每轮配置快照由主循环顶部加载并传入，触发与物化/判定共用同一份（一轮一读）。
 pub struct Scheduler {
     rx: mpsc::Receiver<NoticeEvent>,
@@ -93,6 +106,8 @@ pub struct Scheduler {
     full_session: bool,
     /// key = "{ticker}|{period}"，value = 上次扫到的最新已收盘 bar 的 UTC 秒。
     last_bars: LastBars,
+    /// key 同上，value = 无进展后的退避截止 UTC 秒；now < until 时该 key 不触发。
+    retry_after: LastBars,
 }
 
 impl Scheduler {
@@ -101,7 +116,11 @@ impl Scheduler {
         shared: crate::api::SharedSnapshot,
         full_session: bool,
     ) -> Self {
-        Self { rx, shared, full_session, last_bars: std::collections::HashMap::new() }
+        Self {
+            rx, shared, full_session,
+            last_bars: std::collections::HashMap::new(),
+            retry_after: std::collections::HashMap::new(),
+        }
     }
 
     /// 档位热切换：更新夜盘时段是否纳入触发窗口。
@@ -109,10 +128,22 @@ impl Scheduler {
         self.full_session = full;
     }
 
-    /// 扫描后回写实际拿到的 bar ts：未拿到（拉数失败/预热不足）的不写 → 下 tick 继续重试。
-    pub fn note_bars(&mut self, seen: &LastBars) {
-        for (k, v) in seen {
-            self.last_bars.insert(k.clone(), *v);
+    /// 扫描后回写：attempted 中每个 key，若拿到比上次更新的 bar → 清退避；
+    /// 否则（拉数失败/数据滞后/bar 没前进）→ 写退避截止，避免每 tick 猛扫。
+    pub fn note_scan(&mut self, seen: &LastBars, attempted: &[String]) {
+        for k in attempted {
+            let prev = self.last_bars.get(k).copied();
+            let new = seen.get(k).copied();
+            let progress = match (prev, new) {
+                (_, Some(n)) => prev.is_none_or(|p| n > p),
+                _ => false,
+            };
+            if progress {
+                self.last_bars.insert(k.clone(), new.unwrap());
+                self.retry_after.remove(k);
+            } else {
+                self.retry_after.insert(k.clone(), Utc::now().timestamp() + BACKOFF_SECS);
+            }
         }
     }
 
@@ -135,10 +166,19 @@ impl Scheduler {
         }
         let alerts = self.shared.read().unwrap().alerts.clone();
         let tickers: Vec<String> = alerts.keys().cloned().collect();
-        let groups = active_groups_due(now_utc.timestamp(), pcfg, &alerts, &tickers, &self.last_bars);
+        let now_sec = now_utc.timestamp();
+        let groups = active_groups_due(
+            now_sec, pcfg, &alerts, &tickers, &self.last_bars, &self.retry_after,
+        );
         if groups.is_empty() {
             Tick::Idle
         } else {
+            info!(
+                et = %now_et.format("%Y-%m-%d %H:%M:%S"),
+                groups = ?groups,
+                last_bars = ?self.last_bars,
+                "scheduler: scan triggered (bar-close due)"
+            );
             Tick::Scan { groups }
         }
     }
@@ -251,44 +291,69 @@ mod tests {
     }
 
     #[test]
-    fn due_first_scan_then_wait_until_bar_closes() {
+    fn due_first_scan_then_wait_until_next_bar_closes() {
         let pcfg = pcfg_one("5m");
         let alerts = alerts_with("QQQ", "daily", "5m");
         let tickers = vec!["QQQ".into()];
         let now = 1_797_918_900; // 任意基准秒
+        let no_backoff = LastBars::new();
 
         // 从没扫过 → 立即扫
         let empty = LastBars::new();
-        assert_eq!(active_groups_due(now, &pcfg, &alerts, &tickers, &empty), vec!["daily"]);
+        assert_eq!(active_groups_due(now, &pcfg, &alerts, &tickers, &empty, &no_backoff), vec!["daily"]);
 
-        // 扫到 bar ts=now，5m 未收盘（now < now+300）→ 不扫
+        // 扫到 bar ts=now（它覆盖 now..now+300，now+300 才收盘；
+        // 再过一根到 now+600 才有更新的已收盘 bar）→ 期间不扫
         let last = LastBars::from([("QQQ|5m".into(), now)]);
-        assert!(active_groups_due(now, &pcfg, &alerts, &tickers, &last).is_empty());
-        assert!(active_groups_due(now + 299, &pcfg, &alerts, &tickers, &last).is_empty());
+        assert!(active_groups_due(now, &pcfg, &alerts, &tickers, &last, &no_backoff).is_empty());
+        assert!(active_groups_due(now + 300, &pcfg, &alerts, &tickers, &last, &no_backoff).is_empty());
+        assert!(active_groups_due(now + 599, &pcfg, &alerts, &tickers, &last, &no_backoff).is_empty());
 
-        // 到收盘时刻 → 扫
-        assert_eq!(active_groups_due(now + 300, &pcfg, &alerts, &tickers, &last), vec!["daily"]);
+        // 到 now+600（下一根收盘）→ 扫
+        assert_eq!(active_groups_due(now + 600, &pcfg, &alerts, &tickers, &last, &no_backoff), vec!["daily"]);
     }
 
     #[test]
-    fn due_retries_when_data_lags_until_new_bar_arrives() {
+    fn due_backoffs_on_no_progress_then_retries_after_wait() {
         let pcfg = pcfg_one("5m");
         let alerts = alerts_with("QQQ", "daily", "5m");
         let tickers = vec!["QQQ".into()];
         let now = 1_797_918_900;
+        let no_backoff = LastBars::new();
 
-        // 上次拿到的是上一根（now-300），到 now 已收盘 → 触发
+        // 上次拿到的是上一根（now-300），到 now+600 已有更新的已收盘 bar → 触发
         let stale = LastBars::from([("QQQ|5m".into(), now - 300)]);
-        assert_eq!(active_groups_due(now, &pcfg, &alerts, &tickers, &stale), vec!["daily"]);
+        assert_eq!(active_groups_due(now + 600, &pcfg, &alerts, &tickers, &stale, &no_backoff), vec!["daily"]);
 
-        // 数据滞后：重试多次仍未拿到新 bar（last 不变）→ 一直触发，不漏信号
-        for _ in 0..5 {
-            assert_eq!(active_groups_due(now + 20, &pcfg, &alerts, &tickers, &stale), vec!["daily"]);
+        // 扫描无进展（数据滞后/拉数失败）→ note_scan 写退避 → 退避期内每 tick 都不扫（不撞 pacing）
+        let retry = LastBars::from([("QQQ|5m".into(), now + 600 + BACKOFF_SECS)]);
+        for dt in [20, 40, 120, 179] {
+            assert!(active_groups_due(now + 600 + dt, &pcfg, &alerts, &tickers, &stale, &retry).is_empty());
         }
+        // 退避结束 → 重试
+        assert_eq!(active_groups_due(now + 600 + 180, &pcfg, &alerts, &tickers, &stale, &retry), vec!["daily"]);
 
-        // 拿到新 bar（now）→ 到 now+300 前不再扫
-        let fresh = LastBars::from([("QQQ|5m".into(), now)]);
-        assert!(active_groups_due(now + 20, &pcfg, &alerts, &tickers, &fresh).is_empty());
+        // 拿到新 bar（now+300）→ note_scan 清退避；到下一根收盘前不再扫
+        let fresh = LastBars::from([("QQQ|5m".into(), now + 300)]);
+        assert!(active_groups_due(now + 600 + 180, &pcfg, &alerts, &tickers, &fresh, &no_backoff).is_empty());
+    }
+
+    #[test]
+    fn note_scan_sets_and_clears_backoff() {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut sched = Scheduler::new(rx, crate::new_live_snapshot("regular", vec![]), false);
+        let attempted = vec!["QQQ|5m".into(), "SPY|5m".into()];
+
+        // 首次：QQQ 拿到新 bar，SPY 拉数失败 → QQQ 清退避，SPY 写退避
+        sched.note_scan(&LastBars::from([("QQQ|5m".into(), 1000)]), &attempted);
+        assert_eq!(sched.last_bars.get("QQQ|5m"), Some(&1000));
+        assert!(sched.retry_after.contains_key("SPY|5m"));
+        assert!(!sched.retry_after.contains_key("QQQ|5m"));
+
+        // 第二轮：QQQ 拿到更新的 bar，SPY 仍失败
+        sched.note_scan(&LastBars::from([("QQQ|5m".into(), 1300)]), &attempted);
+        assert_eq!(sched.last_bars.get("QQQ|5m"), Some(&1300));
+        assert!(sched.retry_after.contains_key("SPY|5m"));
     }
 
     #[test]

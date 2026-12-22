@@ -16,7 +16,7 @@ use crate::pivot::{Pivot, Trend};
 // ---------- 可配置分组（config/periods.json） ----------
 
 /// 组内一个信号周期及其开关。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub period: String,
     pub enabled: bool,
@@ -24,7 +24,7 @@ pub struct Member {
 
 /// 一组：按 id 组织若干信号周期。趋势周期不在这里——由 signals.json 的
 /// TrendUp{period} 唯一指定，避免两处配置同一概念（架构闭环）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     pub id: String,
     /// 整组开关。false → 组内全部成员都不拉、不推。
@@ -33,7 +33,7 @@ pub struct Group {
 }
 
 /// 全部周期配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeriodConfig {
     pub groups: Vec<Group>,
 }

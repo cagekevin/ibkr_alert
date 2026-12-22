@@ -3,7 +3,10 @@
 /.env
 /config/.env
 /data/
+/state/
 /exe/
+/.ibkr-alert.lock
+/com.ibkralert.desktop.single-instance
 /web/node_modules/
 /web/dist/
 /web/tsconfig.tsbuildinfo
