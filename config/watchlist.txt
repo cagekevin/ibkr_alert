@@ -1,8 +1,8 @@
 # 标的清单（一行一个，无 US. 前缀）
-# 加标的 = 纯配置改动，直接加，不需要它已有数据。
-# 只做美股 STK/ETF，IBKR 会按 STK/SMART/USD 解析。
-# MVP 先几只重点票（PRD D-9）；全量 179 只待 D-1 拍板后再扩。
+# 界面增删；也可手工编辑，下一轮扫描生效
 QQQ
 AAPL
 TSLA
 NVDA
+SPY
+META

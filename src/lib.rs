@@ -261,7 +261,7 @@ pub async fn run_resident(
     let mut st = state::State::load(&cfg.state_path)?;
     st.prune(Utc::now(), cfg.retention_days);
     // 启动时把 state.json 全部已推历史重建进快照，前端命中/推送记录展示真实全量而非仅本次运行。
-    rebuild_messages_from_state(&shared, &st);
+    rebuild_messages_from_state(&shared, &st, &cfg.indicators);
 
     if cfg.discord_token.is_empty() || cfg.discord_channel.is_empty() {
         return Err(anyhow!("DISCORD_TOKEN / DISCORD_CHANNEL_ID not set (see config/.env.example)"));
@@ -341,7 +341,8 @@ pub async fn run_resident(
                     pcfg: &pcfg, tickers: &tickers, client: &client, cfg: &cfg,
                     st: &mut st, notifier: &notifier, push, mark, shared: &shared,
                 };
-                run_scan(&groups, &mut ctx).await?;
+                let seen = run_scan(&groups, &mut ctx).await?;
+                sched.note_bars(&seen);
             }
             scheduler::Tick::Reconnect => {
                 let groups: Vec<String> = pcfg.groups.iter()
@@ -353,7 +354,8 @@ pub async fn run_resident(
                     pcfg: &pcfg, tickers: &tickers, client: &client, cfg: &cfg,
                     st: &mut st, notifier: &notifier, push, mark, shared: &shared,
                 };
-                run_scan(&groups, &mut ctx).await?;
+                let seen = run_scan(&groups, &mut ctx).await?;
+                sched.note_bars(&seen);
             }
         }
         {
@@ -372,7 +374,8 @@ pub fn new_live_snapshot(session_mode: &str, tickers: Vec<String>) -> api::Share
 
 /// 昨夜隔夜窗口（UTC）：ET 昨天 20:00 → 今天 03:50。档3 显式 between 用（N48b）。
 /// 用当前 UTC 时刻取 ET 日期；ET 20:00 归次日交易日，但窗口边界按自然时刻算。
-fn overnight_window_utc(now_utc: chrono::DateTime<Utc>) -> (OffsetDateTime, OffsetDateTime) {
+/// pub：诊断工具 `examples/diagnose.rs` 复用，保证和生产同一条拉数链。
+pub fn overnight_window_utc(now_utc: chrono::DateTime<Utc>) -> (OffsetDateTime, OffsetDateTime) {
     use chrono::{Datelike, TimeZone};
     let et_today = now_utc.with_timezone(&New_York).date_naive();
     let to_utc = |date: chrono::NaiveDate, h: u32, m: u32| -> OffsetDateTime {
@@ -384,7 +387,8 @@ fn overnight_window_utc(now_utc: chrono::DateTime<Utc>) -> (OffsetDateTime, Offs
 }
 
 /// 合并隔夜 bar 到已拉序列：按 ts_utc 去重（默认窗口段优先），不做填充/压缩。
-fn merge_bars(dst: &mut Vec<Bar>, src: Vec<Bar>) {
+/// pub：诊断工具 `examples/diagnose.rs` 复用，保证和生产同一条拉数链。
+pub fn merge_bars(dst: &mut Vec<Bar>, src: Vec<Bar>) {
     let seen: std::collections::HashSet<i64> = dst.iter().map(|b| b.ts_utc.unix_timestamp()).collect();
     for b in src {
         if seen.contains(&b.ts_utc.unix_timestamp()) {
@@ -397,9 +401,12 @@ fn merge_bars(dst: &mut Vec<Bar>, src: Vec<Bar>) {
 /// 从 state.json 的已推历史重建前端 messages：让命中/推送记录展示全量真实历史，
 /// 而非仅本次进程内存累计。历史记录只有去重键与推送时刻，没有 DIF/趋势等富字段，
 /// 故这些字段标「—」，不编造。展示时间统一走 api::bj_time（北京时间）。
+/// indicator_label 把 state 里的指标 id 映射回内置指标库的 label，与实时命中口径一致；
+/// 映射不到（旧 id 已删）才退回 id，不编造。
 fn rebuild_messages_from_state(
     shared: &Arc<std::sync::RwLock<api::Snapshot>>,
     st: &state::State,
+    indicators: &signal::IndicatorConfig,
 ) {
     // seen_at 是审计日志，同 key 可多条；展示只留每条信号最新一条（按 dedup_key 收口）。
     let mut by_key: std::collections::BTreeMap<String, (i64, api::DiscordMessage)> =
@@ -409,6 +416,10 @@ fn rebuild_messages_from_state(
         let signal_time = api::bj_time(bar_ts);
         let sent_at = api::bj_time(at.timestamp());
         let dedup_key = format!("{}|{}|{}|{}", k.ticker, k.period, k.indicator, k.bar_ts);
+        let indicator_label = indicators.indicators.iter()
+            .find(|i| i.id == k.indicator)
+            .map(|i| i.label.clone())
+            .unwrap_or_else(|| if k.indicator.is_empty() { "历史信号".into() } else { k.indicator.clone() });
         let row = (
             at.timestamp(),
             api::DiscordMessage {
@@ -420,7 +431,7 @@ fn rebuild_messages_from_state(
                 count: 0,
                 dedup_key: dedup_key.clone(),
                 status: "delivered".into(),
-                indicator_label: if k.indicator.is_empty() { "历史信号".into() } else { k.indicator.clone() },
+                indicator_label,
                 dif_change: "—".into(),
                 sent_at,
             },
@@ -795,12 +806,21 @@ struct ScanCtx<'a> {
 }
 
 /// 一次扫描：物化唯一 Bars 表 → 逐组逐票判定 → 持久化 state。
+/// 返回本轮实际拿到的最新已收盘 bar ts（key=ticker|period），供调度器判「下根已收盘」。
 /// Scan 与 Reconnect 统一入口，只差 fired_groups（到点组 vs 全部 active 组）。
-async fn run_scan(fired_groups: &[String], ctx: &mut ScanCtx<'_>) -> Result<()> {
+async fn run_scan(fired_groups: &[String], ctx: &mut ScanCtx<'_>) -> Result<scheduler::LastBars> {
     let pairs = signal::needed_pairs(
         ctx.pcfg, &ctx.cfg.indicators, &ctx.cfg.alerts, ctx.tickers, fired_groups,
     );
     let bars = BarsTable::materialize(&pairs, ctx.client, ctx.cfg, ctx.shared).await;
+    let mut last_bars = scheduler::LastBars::new();
+    for (ticker, period) in &pairs {
+        if let Some(BarsValue::Ready(v)) = bars.get(ticker, period, ctx.cfg.session_mode) {
+            if let Some(last) = v.last() {
+                last_bars.insert(format!("{ticker}|{period}"), last.ts_utc.unix_timestamp());
+            }
+        }
+    }
     for gid in fired_groups {
         let group = match ctx.pcfg.groups.iter().find(|g| &g.id == gid) {
             Some(g) => g,
@@ -812,7 +832,8 @@ async fn run_scan(fired_groups: &[String], ctx: &mut ScanCtx<'_>) -> Result<()> 
             }
         }
     }
-    persist_state(ctx.cfg, ctx.st, ctx.mark)
+    persist_state(ctx.cfg, ctx.st, ctx.mark)?;
+    Ok(last_bars)
 }
 
 /// live 组扫描：纯消费本轮 Bars 表，按规则算公式 → 判定 → 去重推送。

@@ -3,6 +3,9 @@
     "alarm": true,
     "periods": {
       "daily": {
+        "1h": [
+          "cd_buy"
+        ],
         "30m": [
           "cd_buy"
         ],
@@ -12,6 +15,22 @@
       },
       "weekly": {
         "2h": [
+          "cd_buy"
+        ]
+      }
+    }
+  },
+  "SPY": {
+    "alarm": true,
+    "periods": {
+      "daily": {
+        "1h": [
+          "cd_buy"
+        ],
+        "30m": [
+          "cd_buy"
+        ],
+        "5m": [
           "cd_buy"
         ]
       }
