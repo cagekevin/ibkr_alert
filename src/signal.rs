@@ -139,6 +139,85 @@ pub fn trend_for_signal_date(
     crate::pivot::trend_at(pivots, as_of)
 }
 
+// ---------- 信号规则（config/signals.json）：指标可组合，不在代码里写死 ----------
+
+/// 一个条件 = 一个指标的命中。参数只放数值，避免任意 JSON 结构（零正则、结构优先）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "indicator", rename_all = "snake_case")]
+pub enum Condition {
+    /// CD buy 当根命中（本周期）。
+    CdBuy,
+    /// 高一级趋势在（组 trend_ref，跨周期对齐由调用方保证）。
+    TrendUp,
+    /// 价格靠近 EMA50：|close − EMA50| ≤ atr_mult × ATR(14)。
+    Ema50Near { atr_mult: f64 },
+}
+
+/// 一条规则：所有条件同时命中才算信号。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rule {
+    pub id: String,
+    /// 展示文案（推送标题/前端），如「日线趋势 + CD 买入」。
+    pub label: String,
+    pub all: Vec<Condition>,
+}
+
+/// 全部规则配置。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct RuleConfig {
+    pub rules: Vec<Rule>,
+}
+
+impl RuleConfig {
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow!("read {}: {e}", path.display()))?;
+        let cfg: Self = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("parse {}: {e}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+    pub fn save(&self, path: &std::path::Path) -> Result<()> {
+        self.validate()?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+    fn validate(&self) -> Result<()> {
+        let mut ids = std::collections::HashSet::new();
+        for r in &self.rules {
+            if r.id.trim().is_empty() { return Err(anyhow!("empty rule id")); }
+            if !ids.insert(r.id.as_str()) { return Err(anyhow!("duplicate rule id: {}", r.id)); }
+            if r.all.is_empty() { return Err(anyhow!("rule {} has no conditions", r.id)); }
+            for c in &r.all {
+                if let Condition::Ema50Near { atr_mult } = c {
+                    if !atr_mult.is_finite() || *atr_mult <= 0.0 {
+                        return Err(anyhow!("rule {}: atr_mult must be positive finite", r.id));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 评估一条规则在某一根 bar 上是否命中。所有指标结果由调用方预计算好传进来（纯函数）。
+/// `ema50_near[i]` 为该周期 EMA50 靠近指标的命中序列；TrendUp 用 `trend`（已跨周期对齐）。
+pub fn rule_hit(rule: &Rule, i: usize, cd: &[CdFrame], trend: Trend, ema50_near: &[bool]) -> bool {
+    rule.all.iter().all(|c| match c {
+        Condition::CdBuy => cd.get(i).map(|f| f.buy).unwrap_or(false),
+        Condition::TrendUp => trend == Trend::Up,
+        Condition::Ema50Near { .. } => ema50_near.get(i).copied().unwrap_or(false),
+    })
+}
+
 /// 一条命中信号（推送的最小输入）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Signal {
@@ -146,39 +225,14 @@ pub struct Signal {
     pub period: String,
     /// 信号 bar 的展示时间串（北京时间，push 文案与前端用）。
     pub signal_time: String,
-    /// 该票在趋势列表期间的 CD buy 计数（移除列表后重置为 1）。
+    /// 该票在趋势列表期间的命中计数（移除列表后重置为 1）。
     pub nth: u32,
     /// DIF 前一根 / 当前根（展示「|DIF| 缩小」用；首根没有前一根则为 None）。
     pub dif_prev: Option<f64>,
     pub dif_cur: Option<f64>,
-}
-
-/// 在某一根 bar 上判定信号：趋势在 AND CD buy。
-///
-/// `trend` 已由调用方用该组的 trend_ref 算出（跨周期对齐见 `trend_for_signal_date`）。
-/// `as_of` 是本周期 bar 的下标，`cd[as_of].buy` 用已收盘 bar。
-pub fn signal_at(
-    ticker: &str,
-    period: &str,
-    as_of: usize,
-    cd: &[CdFrame],
-    trend: Trend,
-) -> Option<Signal> {
-    let frame = cd.get(as_of)?;
-    if trend == Trend::Up && frame.buy {
-        let dif_cur = Some(frame.d);
-        let dif_prev = if as_of > 0 { Some(cd[as_of - 1].d) } else { None };
-        Some(Signal {
-            ticker: ticker.to_string(),
-            period: period.to_string(),
-            signal_time: String::new(),
-            nth: 0,
-            dif_prev,
-            dif_cur,
-        })
-    } else {
-        None
-    }
+    /// 命中的规则 id 与展示文案。
+    pub rule_id: String,
+    pub rule_label: String,
 }
 
 #[cfg(test)]

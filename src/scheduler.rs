@@ -168,15 +168,22 @@ impl Scheduler {
     /// 错误按语义桶记日志，不按 code 数值写业务分支（kb/07 §1）。
     /// 这里只记日志；1101/1102 的回补判定是连接语义，不算「按码改业务状态」。
     fn log_notice(&self, n: &Notice) {
-        let (bucket, code) = match n.code {
-            1100 => ("Recoverable", "1100"),
-            1101 => ("Recoverable", "1101"),
-            1102 => ("Info", "1102"),
-            100 => ("Recoverable", "100"),
-            2104 | 2106 | 2158 | 2107 | 2108 | 2103 | 2105 => ("Info", "farm"),
-            _ => ("Unknown", "other"),
+        // code 保留真实数值（不写 "farm"/"other" 之类的桶名），否则前端按 code 查 farm 状态永远查不到。
+        let bucket = match n.code {
+            1100 | 1101 | 100 => "Recoverable",
+            1102 | 2104 | 2106 | 2158 | 2107 | 2108 | 2103 | 2105 => "Info",
+            _ => "Unknown",
         };
-        crate::api::push_log(&self.shared, bucket, code, &n.message);
+        let code = n.code.to_string();
+        crate::api::push_log(&self.shared, bucket, &code, &n.message);
+        // farm 状态单独存进快照：日志只留 200 条，farm 消息只在连接时来一次，会被挤掉。
+        if n.code == 2104 || n.code == 2106 {
+            if let Ok(mut s) = self.shared.write() {
+                let at = crate::api::bj_now_string();
+                if n.code == 2104 { s.farm_market_at = at; }
+                else { s.farm_historical_at = at; }
+            }
+        }
         match n.code {
             1100 => warn!(code = n.code, "connectivity lost (transport auto-reconnecting)"),
             1101 => warn!(code = n.code, "connectivity restored, DATA LOST -> backfill"),

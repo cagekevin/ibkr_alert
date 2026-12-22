@@ -39,6 +39,34 @@ fn get_session_mode() -> Result<String, String> {
     read_session_mode().map(|m| m.as_str().to_string()).map_err(|e| e.to_string())
 }
 
+/// 设置信号规则：写 config/signals.json，引擎每轮重载，下一轮生效（不重启）。
+#[tauri::command]
+fn set_rules(rules: signal::RuleConfig) -> Result<signal::RuleConfig, String> {
+    rules.save(std::path::Path::new("config/signals.json")).map_err(|e| e.to_string())?;
+    Ok(rules)
+}
+
+/// 设置标的清单：写 config/watchlist.txt，引擎每轮重载，下一轮生效（不重启）。
+/// 删除票时顺带清掉它在 alerts.json 里的提醒配置，避免残留。
+#[tauri::command]
+fn set_watchlist(watchlist: Vec<String>) -> Result<Vec<String>, String> {
+    let wp = std::path::Path::new("config/watchlist.txt");
+    api::write_watchlist(wp, &watchlist).map_err(|e| e.to_string())?;
+    let ap = std::path::Path::new("config/alerts.json");
+    let mut alerts = api::read_alerts(ap);
+    alerts.retain(|k, _| watchlist.iter().any(|w| w.eq_ignore_ascii_case(k)));
+    api::write_alerts(ap, &alerts).map_err(|e| e.to_string())?;
+    Ok(watchlist)
+}
+
+/// 设置每票提醒配置：写 config/alerts.json，引擎每轮重载，下一轮生效（不重启）。
+#[tauri::command]
+fn set_alerts(alerts: api::Alerts) -> Result<api::Alerts, String> {
+    api::write_alerts(std::path::Path::new("config/alerts.json"), &alerts)
+        .map_err(|e| e.to_string())?;
+    Ok(alerts)
+}
+
 /// 切档位：写 config/.env，引擎每轮重载，下一轮拉数/信号口径即变（不重启）。
 #[tauri::command]
 fn set_session_mode(mode: String) -> Result<String, String> {
@@ -97,7 +125,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot, get_periods, set_periods,
-            get_session_mode, set_session_mode,
+            get_session_mode, set_session_mode, set_alerts, set_watchlist, set_rules,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

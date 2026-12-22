@@ -35,6 +35,60 @@ pub fn bj_now_string() -> String {
     bj_time(Utc::now().timestamp())
 }
 
+// ---------- 每票提醒配置（config/alerts.json） ----------
+
+/// 每票启用的提醒周期：{票: [周期]}。默认全关——文件不存在 / 票不在表里 = 不推。
+pub type Alerts = BTreeMap<String, Vec<String>>;
+
+/// 读 alerts.json。文件不存在 = 空（默认全关）；损坏也返回空 + 由调用方记日志重建。
+pub fn read_alerts(path: &std::path::Path) -> Alerts {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return Alerts::new(),
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// 读 watchlist.txt：一行一个 ticker，# 注释/空行忽略。
+pub fn read_watchlist(path: &std::path::Path) -> Vec<String> {
+    let text = match std::fs::read_to_string(path) { Ok(t) => t, Err(_) => return Vec::new() };
+    text.lines().map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.to_ascii_uppercase())
+        .collect()
+}
+
+/// 原子写 watchlist.txt（临时文件带 pid → fsync → rename）。
+pub fn write_watchlist(path: &std::path::Path, tickers: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let header = "# 标的清单（一行一个，无 US. 前缀）\n# 界面增删；也可手工编辑，下一轮扫描生效\n";
+    let mut out = String::from(header);
+    for t in tickers { out.push_str(&t.to_ascii_uppercase()); out.push('\n'); }
+    let bytes = out.into_bytes();
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// 原子写 alerts.json（临时文件带 pid → fsync → rename，AGENTS.md §六.6）。
+pub fn write_alerts(path: &std::path::Path, alerts: &Alerts) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = serde_json::to_vec_pretty(alerts)?;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 // ---------- 数据形状（前端唯一契约） ----------
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,12 +102,21 @@ pub struct Snapshot {
     pub local_time: String,
     /// 引擎每轮 tick 的真实时刻（北京时间）——读取进度卡片顶部「最后更新」。
     pub last_scan_at: String,
+    /// farm 消息最近一次到达时刻（北京时间），由 notice 处理写入，不依赖滚动日志。
+    pub farm_market_at: String,
+    pub farm_historical_at: String,
     pub conn_state: String,
     pub tickers: Vec<TickerRow>,
     pub messages: Vec<DiscordMessage>,
     pub state_records: Vec<StateRecord>,
     pub logs: Vec<LogEntry>,
     pub pacing_count: u32,
+    /// 每票提醒配置（{票: [周期]}），前端据此显示勾选；默认全关。
+    pub alerts: Alerts,
+    /// 当前标的清单（watchlist.txt），前端据此增删股票。
+    pub watchlist: Vec<String>,
+    /// 当前信号规则（signals.json），前端据此显示规则。
+    pub rules: crate::signal::RuleConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,6 +167,8 @@ pub struct DiscordMessage {
     pub dedup_key: String,
     /// delivered / failed
     pub status: String,
+    /// 命中的规则展示文案（如「日线趋势 + CD 买入」）。
+    pub rule_label: String,
     pub dif_change: String,
     pub sent_at: String,
 }
@@ -258,12 +323,17 @@ pub fn live_snapshot(session_mode: &str, tickers: Vec<String>) -> Snapshot {
         session_mode: session_mode.into(),
         local_time: String::new(),
         last_scan_at: String::new(),
+        farm_market_at: String::new(),
+        farm_historical_at: String::new(),
         conn_state: "connecting".into(),
         tickers: rows,
         messages: Vec::new(),
         state_records: Vec::new(),
         logs: Vec::new(),
         pacing_count: 0,
+        alerts: Alerts::new(),
+        watchlist: Vec::new(),
+        rules: crate::signal::RuleConfig { rules: Vec::new() },
     }
 }
 
@@ -367,21 +437,21 @@ pub fn demo_snapshot() -> Snapshot {
             id: "msg-1".into(), ticker: "NVDA".into(), timeframe: "30m".into(),
             signal_time: "2026-12-21 14:30 ET".into(),
             trend_ref: "日线趋势在 (5ATR 高低点抬高)".into(), count: 2,
-            dedup_key: "NVDA|30m|1766345400".into(), status: "delivered".into(),
+            dedup_key: "NVDA|30m|1766345400".into(), status: "delivered".into(), rule_label: "日线趋势 + CD 买入".into(),
             dif_change: "|DIF|: 0.42 → 0.39 (缩小 7.1% ≥ 1%)".into(), sent_at: "2026-12-22 03:31:04 北京时间".into(),
         },
         DiscordMessage {
             id: "msg-2".into(), ticker: "AAPL".into(), timeframe: "1h".into(),
             signal_time: "2026-12-21 14:00 ET".into(),
             trend_ref: "日线趋势在 (5ATR 高低点抬高)".into(), count: 1,
-            dedup_key: "AAPL|1h|1766343600".into(), status: "delivered".into(),
+            dedup_key: "AAPL|1h|1766343600".into(), status: "delivered".into(), rule_label: "日线趋势 + CD 买入".into(),
             dif_change: "|DIF|: 0.81 → 0.77 (缩小 4.9% ≥ 1%)".into(), sent_at: "2026-12-22 03:01:02 北京时间".into(),
         },
         DiscordMessage {
             id: "msg-3".into(), ticker: "QQQ".into(), timeframe: "2h".into(),
             signal_time: "2026-12-21 12:00 ET".into(),
             trend_ref: "日线趋势在 (5ATR 高低点抬高)".into(), count: 1,
-            dedup_key: "QQQ|2h|1766336400".into(), status: "delivered".into(),
+            dedup_key: "QQQ|2h|1766336400".into(), status: "delivered".into(), rule_label: "日线趋势 + CD 买入".into(),
             dif_change: "|DIF|: 1.12 → 1.04 (缩小 7.1% ≥ 1%)".into(), sent_at: "2026-12-22 01:01:05 北京时间".into(),
         },
     ];
@@ -418,11 +488,16 @@ pub fn demo_snapshot() -> Snapshot {
         session_mode: session.unwrap_or(crate::ibkr::SessionMode::RegularOnly).as_str().into(),
         local_time: "2026-12-22 03:35:00 北京时间".into(),
         last_scan_at: "2026-12-22 03:35:00 北京时间".into(),
+        farm_market_at: "2026-12-22 03:35:01 北京时间".into(),
+        farm_historical_at: "2026-12-22 03:35:02 北京时间".into(),
         conn_state: "connected".into(),
         tickers,
         messages,
         state_records,
         logs,
         pacing_count: 24,
+        alerts: Alerts::new(),
+        watchlist: Vec::new(),
+        rules: crate::signal::RuleConfig { rules: Vec::new() },
     }
 }

@@ -68,7 +68,7 @@ impl Notifier {
     /// 把一条信号格式化成 embed（纯函数，可测）。
     pub fn embed(s: &Signal) -> serde_json::Value {
         json!({
-            "title": format!("🚨 CD buy · {} ({})", s.ticker, s.period),
+            "title": format!("🚨 {} · {} ({})", s.rule_label, s.ticker, s.period),
             "color": COLOR_ALERT,
             "fields": [
                 {"name": "信号时间", "value": s.signal_time.clone(), "inline": true},
@@ -170,9 +170,11 @@ mod tests {
             nth: 2,
             dif_prev: Some(-0.42),
             dif_cur: Some(-0.39),
+            rule_id: "cd_daily_trend".into(),
+            rule_label: "日线趋势 + CD 买入".into(),
         };
         let e = Notifier::embed(&s);
-        assert_eq!(e["title"], "🚨 CD buy · QQQ (30m)");
+        assert_eq!(e["title"], "🚨 日线趋势 + CD 买入 · QQQ (30m)");
         assert_eq!(e["color"], COLOR_ALERT);
         assert_eq!(e["fields"].as_array().unwrap().len(), 3);
         assert_eq!(e["fields"][1]["value"], "第 2 次");

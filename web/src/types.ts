@@ -40,6 +40,8 @@ export interface DiscordMessage {
   count: number;
   dedupKey: string;
   status: 'delivered' | 'failed';
+  /** 命中规则文案 */
+  ruleLabel: string;
   difChange: string;
   sentAt: string;
 }
@@ -61,6 +63,21 @@ export interface LogEntry {
 }
 
 /** 周期配置 = Rust signal.rs::PeriodConfig（camelCase 由 serde rename_all 产生） */
+/** 一条规则的条件：tag=indicator，参数按指标不同 */
+export type SignalCondition =
+  | { indicator: 'cd_buy' }
+  | { indicator: 'trend_up' }
+  | { indicator: 'ema50_near'; atr_mult: number };
+
+/** 信号规则：所有条件同时命中才算信号 */
+export interface SignalRule {
+  id: string;
+  label: string;
+  all: SignalCondition[];
+}
+
+export interface SignalRules { rules: SignalRule[]; }
+
 export interface PeriodConfig {
   groups: {
     id: string;
@@ -77,10 +94,19 @@ export interface Snapshot {
   localTime: string;
   /** 引擎每轮 tick 的真实时刻（北京时间），读取进度卡片「最后更新」 */
   lastScanAt: string;
+  /** farm 消息最近到达时刻（北京时间），由 notice 写入，不依赖滚动日志 */
+  farmMarketAt: string;
+  farmHistoricalAt: string;
   connState: string;
   tickers: TickerRow[];
   messages: DiscordMessage[];
   stateRecords: StateRecord[];
   logs: LogEntry[];
   pacingCount: number;
+  /** 每票提醒配置：{票: [周期]}，默认全关 */
+  alerts: Record<string, string[]>;
+  /** 当前标的清单 */
+  watchlist: string[];
+  /** 信号规则（signals.json） */
+  rules: SignalRules;
 }

@@ -8,6 +8,7 @@ pub mod api;
 pub mod bars;
 pub mod cd;
 pub mod ibkr;
+pub mod indicators;
 pub mod notify;
 pub mod pivot;
 pub mod scheduler;
@@ -40,6 +41,10 @@ struct AppConfig {
     overnight_disabled: std::collections::HashSet<String>,
     /// 连续推送失败告警阈值（PRD FR-5）。
     fail_alert_n: u32,
+    /// 每票提醒配置（唯一真相源 config/alerts.json）。
+    alerts: api::Alerts,
+    /// 信号规则（唯一真相源 config/signals.json）。
+    rules: signal::RuleConfig,
 }
 
 /// 从 config/.env 读 SESSION_MODE（不经进程 env 快照，支持运行时切换）。
@@ -107,6 +112,8 @@ fn load_config() -> Result<AppConfig> {
         session_mode,
         overnight_disabled: read_overnight_disabled("config/overnight_disabled.txt"),
         fail_alert_n: env_or("DISCORD_FAIL_ALERT_N", "3").parse().unwrap_or(3),
+        alerts: api::read_alerts(std::path::Path::new("config/alerts.json")),
+        rules: signal::RuleConfig::load(std::path::Path::new("config/signals.json"))?,
     })
 }
 
@@ -184,9 +191,11 @@ async fn scan_period_replay(
         }
         let date = bars::et_date(bar.ts_utc, New_York);
         let trend = signal::trend_for_signal_date(&pivots, &trend_dates, date);
-        let mut sig = match signal::signal_at(ticker, period, i, &cd, trend) {
-            Some(s) => s,
-            None => continue,
+        if trend != pivot::Trend::Up { continue; } // replay 验证的是原「趋势在 + CD buy」口径
+        let mut sig = signal::Signal {
+            ticker: ticker.into(), period: period.into(), signal_time: String::new(), nth: 0,
+            dif_prev: if i > 0 { Some(cd[i - 1].d) } else { None }, dif_cur: Some(cd[i].d),
+            rule_id: "cd_daily_trend".into(), rule_label: "日线趋势 + CD 买入".into(),
         };
         let bar_ts = bar.ts_utc.unix_timestamp().to_string();
         let key = state::SeenKey {
@@ -259,7 +268,11 @@ pub async fn run_resident(
     }
     let _guard = single_instance_guard()?;
     let pcfg = signal::PeriodConfig::load(std::path::Path::new(config_path))?;
-    let tickers = read_watchlist("config/watchlist.txt")?;
+    let mut tickers = read_watchlist("config/watchlist.txt")?;
+    {
+        let mut s = shared.write().unwrap();
+        s.watchlist = tickers.clone();
+    }
     info!(groups = pcfg.groups.len(), tickers = tickers.len(), "period config loaded");
 
     let (client, notices) = ibkr::connect(&cfg.ibkr).await?;
@@ -268,6 +281,8 @@ pub async fn run_resident(
         let mut s = shared.write().unwrap();
         s.conn_state = "connected".into();
         s.local_time = api::bj_now_string();
+        s.alerts = cfg.alerts.clone();
+        s.rules = cfg.rules.clone();
     }
     info!(address = cfg.ibkr.address(), mode = cfg.session_mode.as_str(), "connected to IBKR");
 
@@ -293,6 +308,32 @@ pub async fn run_resident(
             }
             Err(e) => warn!("reload SESSION_MODE failed: {e} (keeping current)"),
             _ => {}
+        }
+        // 提醒配置 + 标的清单每轮重载：前端增删/勾选后下一轮生效，文件是唯一真相源。
+        {
+            let a = api::read_alerts(std::path::Path::new("config/alerts.json"));
+            if a != cfg.alerts {
+                cfg.alerts = a;
+                let mut s = shared.write().unwrap();
+                s.alerts = cfg.alerts.clone();
+            }
+            let w = api::read_watchlist(std::path::Path::new("config/watchlist.txt"));
+            if w != tickers {
+                info!(n = w.len(), "watchlist reloaded");
+                tickers = w.clone();
+                let mut s = shared.write().unwrap();
+                s.watchlist = w;
+            }
+            match signal::RuleConfig::load(std::path::Path::new("config/signals.json")) {
+                Ok(r) if r != cfg.rules => {
+                    info!(n = r.rules.len(), "signal rules reloaded");
+                    cfg.rules = r.clone();
+                    let mut s = shared.write().unwrap();
+                    s.rules = r;
+                }
+                Err(e) => warn!("reload signals.json failed: {e} (keeping current)"),
+                _ => {}
+            }
         }
         match sched.tick().await {
             scheduler::Tick::Shutdown => {
@@ -396,6 +437,7 @@ fn rebuild_messages_from_state(
                 count: 0,
                 dedup_key: format!("{}|{}|{}", k.ticker, k.period, k.bar_ts),
                 status: "delivered".into(),
+                rule_label: "历史信号".into(),
                 dif_change: "—".into(),
                 sent_at,
             },
@@ -447,6 +489,7 @@ fn accumulate_hit(
         count: sig.nth,
         dedup_key: format!("{ticker}|{period}|{bar_ts}"),
         status: if sent { "delivered" } else { "failed" }.into(),
+        rule_label: sig.rule_label.clone(),
         dif_change: match (sig.dif_prev, sig.dif_cur) {
             (Some(p), Some(c)) => format!("|DIF|: {:.2} → {:.2}", p.abs(), c.abs()),
             _ => "--".into(),
@@ -685,9 +728,17 @@ async fn scan_group_live(
         .collect();
     info!(ticker, group = group.id.as_str(), trend_ref = group.trend_ref.as_str(), trend_n = trend_bars.len(), "trend loaded once for group");
 
+    // 两天窗口：只推当交易日和前一天的信号（PRD §3.3「只补当天」+ 用户定宽限 1 天防漏）。
+    // 更早的信号过期，不推——从源头挡掉历史轰炸，而不是靠缩短预热窗口打补丁。
+    let today_et = Utc::now().with_timezone(&New_York).date_naive();
+    let cutoff_et = today_et - chrono::Duration::days(1);
+    let enabled = cfg.alerts.get(ticker).cloned().unwrap_or_default();
+
     let mut total = 0;
     for member in group.members.iter().filter(|m| m.enabled) {
         let period = member.period.as_str();
+        // 该票没开这个周期的提醒 → 拉数照常（读取进度要有值），但不推、不写 state。
+        let alert_on = enabled.iter().any(|p| p == period);
         // 成员周期若就是 trend_ref，复用已拉的 bars，不重复请求。
         let bars = if period == group.trend_ref {
             trend_bars.clone()
@@ -704,12 +755,43 @@ async fn scan_group_live(
         let highs: Vec<f64> = bars.iter().map(|b| b.high).collect();
         let lows: Vec<f64> = bars.iter().map(|b| b.low).collect();
         let cd = cd::cd_signals(&closes, &highs, &lows).ok_or_else(|| anyhow!("cd length mismatch"))?;
+        // 预计算规则用到的 EMA50 靠近指标（按 atr_mult 去重，同一倍数只算一次）。
+        let mut ema50_cache: std::collections::BTreeMap<String, Vec<bool>> = std::collections::BTreeMap::new();
+        for rule in &cfg.rules.rules {
+            for c in &rule.all {
+                if let signal::Condition::Ema50Near { atr_mult } = c {
+                    ema50_cache.entry(atr_mult.to_string()).or_insert_with(|| {
+                        indicators::ema50_near(&closes, &highs, &lows, *atr_mult)
+                    });
+                }
+            }
+        }
 
         for (i, bar) in bars.iter().enumerate() {
-            if !cd[i].buy { continue; }
             let date = bars::et_date(bar.ts_utc, New_York);
+            // 过期信号（早于前一天）不推；该票没开这个周期也不推。
+            if date < cutoff_et { continue; }
+            if !alert_on { continue; }
             let trend = signal::trend_for_signal_date(&pivots, &trend_dates, date);
-            let mut sig = match signal::signal_at(ticker, period, i, &cd, trend) { Some(s) => s, None => continue };
+            // 遍历所有规则，命中第一条就出信号（同一 bar 只推一次，去重键按 bar_ts）。
+            let hit_rule = cfg.rules.rules.iter().find(|r| {
+                let ema50 = r.all.iter().find_map(|c| match c {
+                    signal::Condition::Ema50Near { atr_mult } => ema50_cache.get(&atr_mult.to_string()),
+                    _ => None,
+                }).map(|v| v.as_slice()).unwrap_or(&[]);
+                signal::rule_hit(r, i, &cd, trend, ema50)
+            });
+            let Some(rule) = hit_rule else { continue };
+            let mut sig = signal::Signal {
+                ticker: ticker.into(),
+                period: period.into(),
+                signal_time: String::new(),
+                nth: 0,
+                dif_prev: if i > 0 { Some(cd[i - 1].d) } else { None },
+                dif_cur: Some(cd[i].d),
+                rule_id: rule.id.clone(),
+                rule_label: rule.label.clone(),
+            };
             let bar_ts = bar.ts_utc.unix_timestamp().to_string();
             let key = state::SeenKey { ticker: ticker.into(), period: period.into(), bar_ts: bar_ts.clone() };
             if st.seen(&key) { continue; }

@@ -13,10 +13,10 @@
     "windows": [
       {
         "title": "IBKR Alert — CD buy 盘中提醒",
-        "width": 1440,
-        "height": 900,
-        "minWidth": 1024,
-        "minHeight": 640
+        "width": 1100,
+        "height": 720,
+        "minWidth": 800,
+        "minHeight": 560
       }
     ],
     "security": {

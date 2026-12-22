@@ -1,0 +1,12 @@
+{
+  "rules": [
+    {
+      "id": "cd_daily_trend",
+      "label": "日线趋势 + CD 买入",
+      "all": [
+        { "indicator": "trend_up" },
+        { "indicator": "cd_buy" }
+      ]
+    }
+  ]
+}

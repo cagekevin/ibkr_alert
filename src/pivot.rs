@@ -34,7 +34,7 @@ pub enum Trend {
 
 /// Wilder ATR：TR 的 RMA。返回与输入等长，前 n-1 个为 None。Python `indicators.atr`。
 /// 长度不齐或 size < n 返回 None（不补 0）。
-fn atr(highs: &[f64], lows: &[f64], closes: &[f64], n: usize) -> Option<Vec<Option<f64>>> {
+pub fn atr(highs: &[f64], lows: &[f64], closes: &[f64], n: usize) -> Option<Vec<Option<f64>>> {
     let size = closes.len();
     if size != highs.len() || size != lows.len() || size < n {
         return None;
