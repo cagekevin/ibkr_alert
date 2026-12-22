@@ -23,6 +23,16 @@
       }
     }
   },
+  "RGTI": {
+    "alarm": true,
+    "periods": {
+      "daily": {
+        "30m": [
+          "cd_buy"
+        ]
+      }
+    }
+  },
   "SPY": {
     "alarm": true,
     "periods": {
