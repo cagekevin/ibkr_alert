@@ -130,7 +130,10 @@ pub fn trend_for_signal_date(
     crate::pivot::trend_at(pivots, as_of)
 }
 
-// ---------- 指标（config/signals.json）：一条指标 = 一条完整判定，内部零件不对外 ----------
+// ---------- 内置指标：一条指标 = 一条完整判定，代码固定，用户只能选/删 ----------
+// 新增指标的唯一入口：在下面的 BUILTIN_INDICATORS 加一条，并在 src/cd.rs / pivot.rs /
+// indicators.rs 实现纯函数零件（若需要新零件再加 Condition 变体与 indicator_hit 分支）。
+// 详见 docs/HOW-TO-ADD-INDICATOR.md。
 
 /// 指标内部零件（不对外暴露，用户只看到「指标」）。参数只放数值（零正则、结构优先）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -155,57 +158,33 @@ pub struct Indicator {
     pub all: Vec<Condition>,
 }
 
-/// 指标库配置。
+/// 内置指标库（代码固定，非文件配置）。新增指标见 docs/HOW-TO-ADD-INDICATOR.md。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct IndicatorConfig {
     pub indicators: Vec<Indicator>,
 }
 
-impl IndicatorConfig {
-    pub fn load(path: &std::path::Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| anyhow!("read {}: {e}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&text)
-            .map_err(|e| anyhow!("parse {}: {e}", path.display()))?;
-        cfg.validate()?;
-        Ok(cfg)
-    }
-    pub fn save(&self, path: &std::path::Path) -> Result<()> {
-        self.validate()?;
-        let bytes = serde_json::to_vec_pretty(self)?;
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    }
-    fn validate(&self) -> Result<()> {
-        let mut ids = std::collections::HashSet::new();
-        for ind in &self.indicators {
-            if ind.id.trim().is_empty() { return Err(anyhow!("empty indicator id")); }
-            if !ids.insert(ind.id.as_str()) { return Err(anyhow!("duplicate indicator id: {}", ind.id)); }
-            if ind.all.is_empty() { return Err(anyhow!("indicator {} has no parts", ind.id)); }
-            for c in &ind.all {
-                match c {
-                    Condition::TrendUp { period } => {
-                        if crate::ibkr::period_minutes(period).is_none() {
-                            return Err(anyhow!("indicator {}: unknown trend period '{period}'", ind.id));
-                        }
-                    }
-                    Condition::Ema50Near { ema_n, atr_n, atr_mult } => {
-                        if *ema_n < 2 || *atr_n < 2 || !atr_mult.is_finite() || *atr_mult <= 0.0 {
-                            return Err(anyhow!("indicator {}: ema_n/atr_n ≥2, atr_mult positive finite", ind.id));
-                        }
-                    }
-                    Condition::CdBuy | Condition::MacdCross => {}
-                }
-            }
-        }
-        Ok(())
+/// 系统内置指标清单：唯一真相源。参数固定，用户只能选/删、不能改或新建。
+pub fn builtin_indicators() -> IndicatorConfig {
+    IndicatorConfig {
+        indicators: vec![
+            Indicator {
+                id: "cd_buy".into(), label: "CD 买入".into(),
+                all: vec![Condition::CdBuy],
+            },
+            Indicator {
+                id: "macd_cross".into(), label: "MACD 金叉".into(),
+                all: vec![Condition::MacdCross],
+            },
+            Indicator {
+                id: "trend_up_daily".into(), label: "日线趋势在".into(),
+                all: vec![Condition::TrendUp { period: "daily".into() }],
+            },
+            Indicator {
+                id: "ema50_near".into(), label: "EMA50 靠近".into(),
+                all: vec![Condition::Ema50Near { ema_n: 50, atr_n: 14, atr_mult: 1.0 }],
+            },
+        ],
     }
 }
 
@@ -234,15 +213,22 @@ pub fn active_periods_for(
     if !pcfg.group_active(group) {
         return Vec::new();
     }
-    let enabled = alerts
+    let periods = alerts
         .get(ticker)
-        .and_then(|a| a.periods.get(group.id.as_str()))
-        .cloned()
-        .unwrap_or_default();
+        .and_then(|a| a.periods.get(group.id.as_str()));
     group.members.iter()
-        .filter(|m| m.enabled && enabled.iter().any(|p| p == &m.period))
+        .filter(|m| m.enabled && periods.and_then(|ps| ps.get(&m.period)).is_some_and(|ids| !ids.is_empty()))
         .map(|m| m.period.clone())
         .collect()
+}
+
+/// 某票在某组某周期上挂的指标 id（供判定层只跑这些指标，分别出信号）。
+pub fn enabled_indicator_ids(alerts: &crate::api::Alerts, ticker: &str, group_id: &str, period: &str) -> Vec<String> {
+    alerts.get(ticker)
+        .and_then(|a| a.periods.get(group_id))
+        .and_then(|ps| ps.get(period))
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// 本轮需要拉数的 (ticker, period) 去重集合。
@@ -398,10 +384,14 @@ mod tests {
         alerts.insert("QQQ".into(), crate::api::TickerAlert {
             alarm: true,
             periods: std::collections::BTreeMap::from([
-                ("daily".into(), vec!["30m".into(), "daily".into()]),
-                ("weekly".into(), vec!["daily".into()]),
+                ("daily".into(), std::collections::BTreeMap::from([
+                    ("30m".into(), vec!["r".into()]),
+                    ("daily".into(), vec!["r".into()]),
+                ])),
+                ("weekly".into(), std::collections::BTreeMap::from([
+                    ("daily".into(), vec!["r".into()]),
+                ])),
             ]),
-            indicator_ids: vec!["r".into()],
         });
         let tickers = vec!["QQQ".into(), "AAPL".into()]; // AAPL 未勾选
         let fired = vec!["daily".into(), "weekly".into()];
@@ -427,9 +417,10 @@ mod tests {
         alerts.insert("QQQ".into(), crate::api::TickerAlert {
             alarm: true,
             periods: std::collections::BTreeMap::from([
-                ("daily".into(), vec!["30m".into()]),
+                ("daily".into(), std::collections::BTreeMap::from([
+                    ("30m".into(), vec!["r".into()]),
+                ])),
             ]),
-            indicator_ids: vec!["r".into()],
         });
         let pairs = needed_pairs(&pcfg, &indicators, &alerts, &["QQQ".into()], &["daily".into()]);
         assert_eq!(pairs, vec![("QQQ".into(), "30m".into()), ("QQQ".into(), "daily".into())]);

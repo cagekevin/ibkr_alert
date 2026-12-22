@@ -39,13 +39,6 @@ fn get_session_mode() -> Result<String, String> {
     read_session_mode().map(|m| m.as_str().to_string()).map_err(|e| e.to_string())
 }
 
-/// 设置信号规则：写 config/signals.json，引擎每轮重载，下一轮生效（不重启）。
-#[tauri::command]
-fn set_indicators(indicators: signal::IndicatorConfig) -> Result<signal::IndicatorConfig, String> {
-    indicators.save(std::path::Path::new("config/signals.json")).map_err(|e| e.to_string())?;
-    Ok(indicators)
-}
-
 /// 设置标的清单：写 config/watchlist.txt，引擎每轮重载，下一轮生效（不重启）。
 /// 删除票时顺带清掉它在 alerts.json 里的提醒配置，避免残留。
 #[tauri::command]
@@ -76,6 +69,37 @@ fn set_session_mode(mode: String) -> Result<String, String> {
     Ok(parsed.as_str().to_string())
 }
 
+/// 启动/重试引擎的唯一入口：置 connecting → spawn → 失败写 failed。
+/// 运行中 Gateway 断开由 ibapi transport + Tick::Reconnect 自动处理，不经过这里。
+fn spawn_engine(shared: api::SharedSnapshot, config_path: PathBuf) {
+    {
+        let mut s = shared.write().unwrap();
+        s.conn_state = "connecting".into();
+        for row in &mut s.tickers {
+            row.error_msg = None;
+        }
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = run_resident(shared.clone(), true, true, config_path.to_str().unwrap_or("config/periods.json")).await {
+            eprintln!("engine failed: {e}");
+            // 把失败写进快照，前端显示真实原因（按钮只在 failed 时出现，供手动重试）。
+            if let Ok(mut s) = shared.write() {
+                s.conn_state = "failed".into();
+                if let Some(row) = s.tickers.first_mut() {
+                    row.error_msg = Some(format!("引擎启动失败: {e}"));
+                }
+            }
+        }
+    });
+}
+
+/// 手动重试：仅在「引擎启动失败」时由前端调用；运行中断线不经过这里。
+#[tauri::command]
+fn restart_engine(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    spawn_engine(state.shared.clone(), state.config_path.clone());
+    Ok(())
+}
+
 /// 打包二进制固定落在 <项目根>/exe/，其上一级即项目根。
 /// 唯一判据：程序所在目录；不向上探测、不读环境变量、不依赖 cwd。
 fn project_root() -> Result<PathBuf, String> {
@@ -96,28 +120,15 @@ fn main() {
             let tickers = read_watchlist("config/watchlist.txt").unwrap_or_default();
             let shared = new_live_snapshot(&session, tickers);
 
-            // 常驻引擎在后台 task 跑；Tauri 窗口只是展示层。
-            let engine_shared = shared.clone();
-            let ui_shared = shared.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(e) = run_resident(engine_shared, true, true, "config/periods.json").await {
-                    eprintln!("engine failed: {e}");
-                    // 把启动失败写进快照，前端显示真实原因，不再笼统「连接失败」。
-                    if let Ok(mut s) = ui_shared.write() {
-                        s.conn_state = "failed".into();
-                        if let Some(row) = s.tickers.first_mut() {
-                            row.error_msg = Some(format!("引擎启动失败: {e}"));
-                        }
-                    }
-                }
-            });
+            // 常驻引擎在后台 task 跑；Tauri 窗口只是展示层。启动/重试共用 spawn_engine。
+            spawn_engine(shared.clone(), config_path.clone());
 
             app.manage(AppState { shared, config_path });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot, get_periods, set_periods,
-            get_session_mode, set_session_mode, set_alerts, set_watchlist, set_indicators,
+            get_session_mode, set_session_mode, set_alerts, set_watchlist, restart_engine,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

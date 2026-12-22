@@ -113,7 +113,7 @@ fn load_config() -> Result<AppConfig> {
         overnight_disabled: read_overnight_disabled("config/overnight_disabled.txt"),
         fail_alert_n: env_or("DISCORD_FAIL_ALERT_N", "3").parse().unwrap_or(3),
         alerts: api::read_alerts(std::path::Path::new("config/alerts.json")),
-        indicators: signal::IndicatorConfig::load(std::path::Path::new("config/signals.json"))?,
+        indicators: signal::builtin_indicators(),
     })
 }
 
@@ -201,6 +201,7 @@ async fn scan_period_replay(
         let key = state::SeenKey {
             ticker: ticker.to_string(),
             period: period.to_string(),
+            indicator: "cd_daily_trend".into(),
             bar_ts: bar_ts.clone(),
         };
         if st.seen(&key) {
@@ -322,18 +323,8 @@ pub async fn run_resident(
                 let mut s = shared.write().unwrap();
                 s.watchlist = w;
             }
-            match signal::IndicatorConfig::load(std::path::Path::new("config/signals.json")) {
-                Ok(r) if r != cfg.indicators => {
-                    info!(n = r.indicators.len(), "indicators reloaded");
-                    cfg.indicators = r.clone();
-                    let mut s = shared.write().unwrap();
-                    s.indicators = r;
-                }
-                Err(e) => warn!("reload signals.json failed: {e} (keeping current)"),
-                _ => {}
-            }
         }
-        // periods.json 一轮只读一次，与 alerts/indicators/tickers/session_mode 一起在 tick 前冻结；
+        // periods.json 一轮只读一次，与 alerts/tickers/session_mode 一起在 tick 前冻结；
         // 触发（sched.tick）与物化/判定（run_scan）共用这一份快照。
         let pcfg = signal::PeriodConfig::load(std::path::Path::new(config_path))
             .unwrap_or_else(|e| {
@@ -411,12 +402,15 @@ fn rebuild_messages_from_state(
     shared: &Arc<std::sync::RwLock<api::Snapshot>>,
     st: &state::State,
 ) {
-    let mut rows: Vec<(i64, api::DiscordMessage)> = Vec::new();
+    // seen_at 是审计日志，同 key 可多条；展示只留每条信号最新一条（按 dedup_key 收口）。
+    let mut by_key: std::collections::BTreeMap<String, (i64, api::DiscordMessage)> =
+        std::collections::BTreeMap::new();
     for (k, at) in &st.seen_at {
         let bar_ts = k.bar_ts.parse::<i64>().unwrap_or(0);
         let signal_time = api::bj_time(bar_ts);
         let sent_at = api::bj_time(at.timestamp());
-        rows.push((
+        let dedup_key = format!("{}|{}|{}|{}", k.ticker, k.period, k.indicator, k.bar_ts);
+        let row = (
             at.timestamp(),
             api::DiscordMessage {
                 id: String::new(),
@@ -425,14 +419,20 @@ fn rebuild_messages_from_state(
                 signal_time: signal_time.clone(),
                 trend_ref: "高一级 5ATR 高低点抬高".into(),
                 count: 0,
-                dedup_key: format!("{}|{}|{}", k.ticker, k.period, k.bar_ts),
+                dedup_key: dedup_key.clone(),
                 status: "delivered".into(),
-                indicator_label: "历史信号".into(),
+                indicator_label: if k.indicator.is_empty() { "历史信号".into() } else { k.indicator.clone() },
                 dif_change: "—".into(),
                 sent_at,
             },
-        ));
+        );
+        // 同 key 保留推送时间最新的一条（不假设 seen_at 有序）。
+        match by_key.get(&dedup_key) {
+            Some((prev_ts, _)) if *prev_ts >= row.0 => {}
+            _ => { by_key.insert(dedup_key, row); }
+        }
     }
+    let mut rows: Vec<(i64, api::DiscordMessage)> = by_key.into_values().collect();
     rows.sort_by_key(|(ts, _)| *ts);
     let mut s = shared.write().unwrap();
     s.messages = rows
@@ -472,15 +472,15 @@ fn accumulate_hit(
     let mut s = shared.write().unwrap();
     // 闹钟关 = 不推送记录（不是失败）；格子照常拉数、判定，signals 仍标 hit。
     if alarm_on {
-        let msg_id = format!("msg-{}", s.messages.len() + 1);
-        s.messages.push(api::DiscordMessage {
-            id: msg_id,
+        let dedup_key = format!("{ticker}|{period}|{}|{bar_ts}", sig.indicator_id);
+        let msg = api::DiscordMessage {
+            id: String::new(),
             ticker: ticker.into(),
             timeframe: period.into(),
             signal_time: sig.signal_time.clone(),
             trend_ref: "高一级 5ATR 高低点抬高".into(),
             count: sig.nth,
-            dedup_key: format!("{ticker}|{period}|{bar_ts}"),
+            dedup_key: dedup_key.clone(),
             status: if sent { "delivered" } else { "failed" }.into(),
             indicator_label: sig.indicator_label.clone(),
             dif_change: match (sig.dif_prev, sig.dif_cur) {
@@ -488,7 +488,16 @@ fn accumulate_hit(
                 _ => "--".into(),
             },
             sent_at: api::bj_now_string(),
-        });
+        };
+        // 展示层按 dedup_key 唯一：同 key 更新（如失败→补推成功），不追加重复行。
+        if let Some(existing) = s.messages.iter_mut().find(|m| m.dedup_key == dedup_key) {
+            *existing = msg;
+        } else {
+            s.messages.push(msg);
+        }
+        for (i, m) in s.messages.iter_mut().enumerate() {
+            m.id = format!("msg-{}", i + 1);
+        }
     }
     if let Some(row) = s.tickers.iter_mut().find(|r| r.symbol == ticker) {
         row.signals.insert(
@@ -880,18 +889,18 @@ async fn scan_group_live(
                 }
             }
         }
-        // 本票选中的指标：从指标库按 id 取，缺省 CD（TickerAlert::default 已给 cd_daily_trend）。
+        // 本周期挂的指标（组→周期→[指标id]），从指标库按 id 取；分别出信号。
         let selected: Vec<&signal::Indicator> = {
-            let ids = cfg.alerts.get(ticker).map(|a| a.indicator_ids.as_slice()).unwrap_or(&[]);
+            let ids = signal::enabled_indicator_ids(&cfg.alerts, ticker, &group.id, period);
             cfg.indicators.indicators.iter().filter(|ind| ids.contains(&ind.id)).collect()
         };
 
         for (i, bar) in mbars.iter().enumerate() {
             let date = bars::et_date(bar.ts_utc, New_York);
-            // 过期信号（早于前一天）不推；该票没开这个周期也不推。
+            // 过期信号（早于前一天）不推。
             if date < cutoff_et { continue; }
-            // 只跑该票选中的指标；命中第一条就出信号（同一 bar 只推一次，去重键按 bar_ts）。
-            let hit_ind = selected.iter().find(|ind| {
+            // 该周期挂的每个指标各自判定：分别出信号，同一 bar 上多个指标命中各推一条。
+            for ind in &selected {
                 let ema = ind.all.iter().find_map(|c| match c {
                     signal::Condition::Ema50Near { ema_n, atr_n, atr_mult } =>
                         ema_cache.get(&format!("{ema_n}|{atr_n}|{atr_mult}")),
@@ -904,58 +913,57 @@ async fn scan_group_live(
                 let trend = trend_cache.get(trend_period)
                     .map(|(pivots, dates)| signal::trend_for_signal_date(pivots, dates, date))
                     .unwrap_or(pivot::Trend::Unknown);
-                signal::indicator_hit(ind, i, &cd, trend, ema)
-            });
-            let Some(ind) = hit_ind else { continue };
-            let mut sig = signal::Signal {
-                ticker: ticker.into(),
-                period: period.into(),
-                signal_time: String::new(),
-                nth: 0,
-                dif_prev: if i > 0 { Some(cd[i - 1].d) } else { None },
-                dif_cur: Some(cd[i].d),
-                indicator_id: ind.id.clone(),
-                indicator_label: ind.label.clone(),
-            };
-            let bar_ts = bar.ts_utc.unix_timestamp().to_string();
-            let key = state::SeenKey { ticker: ticker.into(), period: period.into(), bar_ts: bar_ts.clone() };
-            if st.seen(&key) { continue; }
-            sig.signal_time = api::bj_time(bar.ts_utc.unix_timestamp());
-            sig.nth = st.seen_at.iter().filter(|(k, _)| k.ticker == ticker && k.period == period).count() as u32 + 1;
-            // 闹钟总开关：关 = 命中也不推、不写 state（开闹钟后按去重补推）。
-            let alarm_on = cfg.alerts.get(ticker).map(|a| a.alarm).unwrap_or(false);
-            let sent = if push && alarm_on {
-                match notifier.send(&sig).await {
-                    Ok(()) => {
-                        info!(ticker, period, bar_ts, nth = sig.nth, "pushed to Discord");
-                        api::push_log(shared, "Info", "-", format!("Discord 推送成功: {ticker}|{period}|{bar_ts}"));
-                        true
-                    }
-                    Err(e) => {
-                        // 推送失败不写 state（下次补推），记日志继续扫其余命中，不中断整组。
-                        let n = notifier.consecutive_failures();
-                        warn!(ticker, period, bar_ts, n, "{e} (not marked, will retry next scan)");
-                        api::push_log(shared, "Recoverable", "-", format!("推送失败（连续 {n} 次），下次补推: {ticker}|{period}|{bar_ts} — {e}"));
-                        // 连续失败达阈值 → 告警一次（日志 + 前端 Fatal，不推 Discord——故障源可能就是 Discord）。
-                        if notifier.should_alert() {
-                            warn!(n, "consecutive Discord push failures reached alert threshold");
-                            api::push_log(shared, "Fatal", "DISCORD", format!("连续 {n} 次推送失败，Discord 通道可能故障；state 未标已推，恢复后补推"));
+                if !signal::indicator_hit(ind, i, &cd, trend, ema) { continue; }
+
+                let mut sig = signal::Signal {
+                    ticker: ticker.into(),
+                    period: period.into(),
+                    signal_time: String::new(),
+                    nth: 0,
+                    dif_prev: if i > 0 { Some(cd[i - 1].d) } else { None },
+                    dif_cur: Some(cd[i].d),
+                    indicator_id: ind.id.clone(),
+                    indicator_label: ind.label.clone(),
+                };
+                let bar_ts = bar.ts_utc.unix_timestamp().to_string();
+                let key = state::SeenKey {
+                    ticker: ticker.into(), period: period.into(),
+                    indicator: ind.id.clone(), bar_ts: bar_ts.clone(),
+                };
+                if st.seen(&key) { continue; }
+                sig.signal_time = api::bj_time(bar.ts_utc.unix_timestamp());
+                sig.nth = st.seen_at.iter().filter(|(k, _)| k.ticker == ticker && k.period == period && k.indicator == ind.id).count() as u32 + 1;
+                // 闹钟总开关：关 = 命中也不推、不写 state（开闹钟后按去重补推）。
+                let alarm_on = cfg.alerts.get(ticker).map(|a| a.alarm).unwrap_or(false);
+                let sent = if push && alarm_on {
+                    match notifier.send(&sig).await {
+                        Ok(()) => {
+                            info!(ticker, period, bar_ts, nth = sig.nth, indicator = ind.id.as_str(), "pushed to Discord");
+                            api::push_log(shared, "Info", "-", format!("Discord 推送成功: {ticker}|{period}|{bar_ts}|{}", ind.id));
+                            true
                         }
-                        false
+                        Err(e) => {
+                            let n = notifier.consecutive_failures();
+                            warn!(ticker, period, bar_ts, n, indicator = ind.id.as_str(), "{e} (not marked, will retry next scan)");
+                            api::push_log(shared, "Recoverable", "-", format!("推送失败（连续 {n} 次），下次补推: {ticker}|{period}|{bar_ts}|{} — {e}", ind.id));
+                            if notifier.should_alert() {
+                                warn!(n, "consecutive Discord push failures reached alert threshold");
+                                api::push_log(shared, "Fatal", "DISCORD", format!("连续 {n} 次推送失败，Discord 通道可能故障；state 未标已推，恢复后补推"));
+                            }
+                            false
+                        }
                     }
+                } else {
+                    info!(ticker, period, bar_ts, nth = sig.nth, indicator = ind.id.as_str(), alarm_on, "not pushed");
+                    false
+                };
+                // 写 state：dry-run 不写；baseline 写；正常模式只有闹钟开且推送成功才写。
+                if mark && (!push || sent) {
+                    st.mark(key.clone(), Utc::now());
                 }
-            } else {
-                info!(ticker, period, bar_ts, nth = sig.nth, alarm_on, "not pushed");
-                false
-            };
-            // 写 state 的条件：dry-run 不写；baseline 不推但写（建基线）；
-            // 正常模式只有闹钟开且推送成功才写（闹钟关/失败不标已推，下次补推）。
-            if mark && (!push || sent) {
-                st.mark(key.clone(), Utc::now());
+                accumulate_hit(shared, ticker, period, &sig, &bar_ts, sent, mark, alarm_on);
+                total += 1;
             }
-            // 状态汇聚：命中写进前端快照。闹钟开才记推送记录，signals 照常标 hit。
-            accumulate_hit(shared, ticker, period, &sig, &bar_ts, sent, mark, alarm_on);
-            total += 1;
         }
     }
     Ok(total)

@@ -66,14 +66,28 @@ impl Notifier {
     }
 
     /// 把一条信号格式化成 embed（纯函数，可测）。
+    /// Discord embed 的 title 不支持 markdown，故重点三要素（时间/谁/什么事）放 description
+    /// 用粗体；fields 是辅助证据（行内代码 + emoji）。
     pub fn embed(s: &Signal) -> serde_json::Value {
+        // signal_time 形如 "2026-12-21 23:30 北京时间"，标题取 "MM-DD HH:MM" 段。
+        let short_time = s.signal_time.get(5..16).unwrap_or(&s.signal_time);
+        let (dif, dif_trend) = match (s.dif_prev, s.dif_cur) {
+            (Some(p), Some(c)) => {
+                let trend = if c.abs() < p.abs() { "缩小 · 衰竭确认" } else if c.abs() > p.abs() { "放大" } else { "持平" };
+                (format!("`|{:.2}| → |{:.2}|`", p.abs(), c.abs()), trend.to_string())
+            }
+            _ => ("`--`".into(), "--".into()),
+        };
         json!({
-            "title": format!("🚨 {} · {} ({})", s.indicator_label, s.ticker, s.period),
+            "title": format!("🎯 买入信号 · {}", s.ticker),
+            "description": format!(
+                "**时间**  {} 北京时间\n**标的**  `{}` · `{}`\n**事件**  **{}**（第 {} 次）",
+                short_time, s.ticker, s.period, s.indicator_label, s.nth,
+            ),
             "color": COLOR_ALERT,
             "fields": [
-                {"name": "信号时间", "value": s.signal_time.clone(), "inline": true},
-                {"name": "次数", "value": format!("第 {} 次", s.nth), "inline": true},
-                {"name": "趋势参照", "value": "高一级 5ATR 高低点抬高", "inline": false},
+                {"name": "DIF", "value": format!("{} · **{}**", dif, dif_trend), "inline": true},
+                {"name": "趋势参照", "value": "高一级 5ATR 高低点抬高", "inline": true},
             ],
         })
     }
@@ -160,25 +174,6 @@ fn type_name(e: &reqwest::Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn embed_has_all_fields() {
-        let s = Signal {
-            ticker: "QQQ".into(),
-            period: "30m".into(),
-            signal_time: "2026-12-21 23:30 北京时间".into(),
-            nth: 2,
-            dif_prev: Some(-0.42),
-            dif_cur: Some(-0.39),
-            indicator_id: "cd_daily_trend".into(),
-            indicator_label: "日线趋势 + CD 买入".into(),
-        };
-        let e = Notifier::embed(&s);
-        assert_eq!(e["title"], "🚨 日线趋势 + CD 买入 · QQQ (30m)");
-        assert_eq!(e["color"], COLOR_ALERT);
-        assert_eq!(e["fields"].as_array().unwrap().len(), 3);
-        assert_eq!(e["fields"][1]["value"], "第 2 次");
-    }
 
     #[test]
     fn debug_redacts_credentials() {

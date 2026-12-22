@@ -1,6 +1,7 @@
 //! 去重状态。Owner：`src/state.rs`（AGENTS.md §五）。
 //!
-//! 去重键 `{票, 周期, 信号bar时间戳}`，保留 N 天。
+//! 去重键 `{票, 周期, 指标, 信号bar时间戳}`，保留 N 天。
+//! 指标进 key：同一 bar 上不同指标各自命中各自推（分别出信号）。
 //! **推送成功后才写 state**——推送失败但标记已推 = 真丢（docs/PRD.md §5）。
 
 use anyhow::{Context, Result};
@@ -14,6 +15,9 @@ use std::path::Path;
 pub struct SeenKey {
     pub ticker: String,
     pub period: String,
+    /// 命中的指标 id，缺省兼容旧 state（serde default）。
+    #[serde(default)]
+    pub indicator: String,
     /// 信号 bar 时间戳（UTC ISO8601，跨重启稳定）。
     pub bar_ts: String,
 }
@@ -74,7 +78,7 @@ mod tests {
     #[test]
     fn mark_is_idempotent_and_prune_removes_old() {
         let mut s = State::default();
-        let k = SeenKey { ticker: "QQQ".into(), period: "30m".into(), bar_ts: "2026-12-21T10:30:00Z".into() };
+        let k = SeenKey { ticker: "QQQ".into(), period: "30m".into(), indicator: "cd_daily_trend".into(), bar_ts: "2026-12-21T10:30:00Z".into() };
         let now = Utc::now();
         s.mark(k.clone(), now);
         s.mark(k.clone(), now);

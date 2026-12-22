@@ -37,24 +37,19 @@ pub fn bj_now_string() -> String {
 
 // ---------- 每票提醒配置（config/alerts.json） ----------
 
-/// 每票配置：闹钟总开关（命中是否推 Discord）+ 按组存的周期清单（拉哪些周期）。
-/// 一个概念两个属性：格子管「拉什么」，铃铛管「推不推」。
+/// 每票配置：闹钟总开关 + 按组→周期→指标列表的判定矩阵。
+/// 一个交点 (票, 组, 周期, 指标) = 一条判定；「在列表里」即启用，删掉即移除，无开关态。
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TickerAlert {
     /// 闹钟开关：命中时是否推 Discord（整票总开关），缺省 false（没点就没色）。
     #[serde(default)]
     pub alarm: bool,
-    /// 按组存的周期清单，与 periods.json 对齐：跨组周期重名也不歧义。
+    /// 组 → 周期 → [指标id]。跨组周期重名不歧义；列表空 = 该周期不拉数。
     #[serde(default)]
-    pub periods: BTreeMap<String, Vec<String>>,
-    /// 该票选中的指标 id 列表，缺省 [cd_daily_trend]（CD 默认）。
-    #[serde(default = "default_indicator_ids")]
-    pub indicator_ids: Vec<String>,
+    pub periods: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
-fn default_indicator_ids() -> Vec<String> { vec!["cd_daily_trend".into()] }
-
-/// 每票提醒配置：{票: {alarm: bool, periods: {组id: [周期]}}}。
+/// 每票提醒配置：{票: {alarm: bool, periods: {组id: {周期: [指标id]}}}}。
 /// 文件不存在 / 票不在表里 = 闹钟关、不拉任何周期。
 pub type Alerts = BTreeMap<String, TickerAlert>;
 

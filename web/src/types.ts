@@ -103,8 +103,8 @@ export interface Snapshot {
   stateRecords: StateRecord[];
   logs: LogEntry[];
   pacingCount: number;
-  /** 每票配置：{票: {alarm: 是否推, periods: {组id: [周期]}, indicator_ids: [指标id]}} */
-  alerts: Record<string, { alarm: boolean; periods: Record<string, string[]>; indicator_ids: string[] }>;
+  /** 每票配置：{票: {alarm: 是否推, periods: {组id: {周期: [指标id]}}}} */
+  alerts: Record<string, { alarm: boolean; periods: Record<string, Record<string, string[]>> }>;
   /** 当前标的清单 */
   watchlist: string[];
   /** 指标库（signals.json） */

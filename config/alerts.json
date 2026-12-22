@@ -2,9 +2,19 @@
   "QQQ": {
     "alarm": true,
     "periods": {
-      "daily": ["30m"],
-      "weekly": ["2h"]
-    },
-    "indicator_ids": ["cd_daily_trend"]
+      "daily": {
+        "30m": [
+          "cd_buy"
+        ],
+        "5m": [
+          "cd_buy"
+        ]
+      },
+      "weekly": {
+        "2h": [
+          "cd_buy"
+        ]
+      }
+    }
   }
 }

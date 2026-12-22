@@ -1,12 +1,25 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
-  Clock, AlertTriangle, X, AlertOctagon, Settings2, Save,
-  RotateCcw as ReloadIcon, CheckCircle2, WifiOff, Terminal, ChevronDown,
-  Activity, MessageSquare, Bell,
+  Clock,
+  AlertTriangle,
+  X,
+  AlertOctagon,
+  Settings2,
+  Save,
+  RotateCcw as ReloadIcon,
+  CheckCircle2,
+  WifiOff,
+  Terminal,
+  ChevronDown,
+  Activity,
+  Bell,
+  Plus,
+  RefreshCw,
 } from 'lucide-react';
 import { useSnapshot } from './useSnapshot';
 import { usePeriodConfig } from './usePeriodConfig';
-import type { Snapshot, TickerRow, DiscordMessage, PeriodConfig, IndicatorConfig, SignalCondition } from './types';
+import { useTouchedDraft } from './useTouchedDraft';
+import type { Snapshot, TickerRow, DiscordMessage, PeriodConfig } from './types';
 import { invoke } from '@tauri-apps/api/core';
 
 const SESSION_MODES = [
@@ -16,105 +29,172 @@ const SESSION_MODES = [
 ] as const;
 
 const PERIOD_LABEL: Record<string, string> = {
-  '5m': '5分钟', '30m': '30分钟', '1h': '1小时', '2h': '2小时',
-  '4h': '4小时', 'daily': '日线', 'weekly': '周线',
+  '5m': '5分',
+  '30m': '30分',
+  '1h': '1时',
+  '2h': '2时',
+  '4h': '4时',
+  daily: '日线',
+  weekly: '周线',
 };
 const periodLabel = (p: string) => PERIOD_LABEL[p] ?? p;
 
-const connMeta: Record<string, { label: string; cls: string }> = {
-  connected: { label: '已连接', cls: 'text-emerald-400 border-emerald-500/30 bg-emerald-500/10' },
-  connecting: { label: '连接中…', cls: 'text-amber-400 border-amber-500/30 bg-amber-500/10' },
-  failed: { label: '引擎未就绪 · 看日志', cls: 'text-rose-400 border-rose-500/30 bg-rose-500/10' },
+const LOG_BUCKETS = ['全部', 'Fatal', 'Recoverable', 'NoData', 'Warn', 'Info', 'Unknown'] as const;
+
+const connMeta: Record<string, { label: string; dot: string; cls: string }> = {
+  connected: {
+    label: '已连接',
+    dot: 'bg-emerald-400',
+    cls: 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10',
+  },
+  connecting: {
+    label: '连接中…',
+    dot: 'bg-amber-400 animate-pulse',
+    cls: 'text-amber-300 border-amber-500/30 bg-amber-500/10',
+  },
+  failed: {
+    label: '引擎未就绪',
+    dot: 'bg-rose-400',
+    cls: 'text-rose-300 border-rose-500/30 bg-rose-500/10',
+  },
 };
 
-const bjDate = (d: Date) => new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
-}).format(d);
+const bucketBadgeCls: Record<string, string> = {
+  Fatal: 'text-rose-300 bg-rose-500/15 border-rose-500/30',
+  Recoverable: 'text-amber-300 bg-amber-500/15 border-amber-500/30',
+  NoData: 'text-slate-300 bg-slate-500/15 border-slate-500/30',
+  Warn: 'text-amber-200 bg-amber-500/10 border-amber-500/25',
+  Info: 'text-sky-300 bg-sky-500/10 border-sky-500/25',
+  Unknown: 'text-gray-400 bg-gray-500/10 border-gray-500/25',
+};
+
+const bjDate = (d: Date) =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
 
 function farmTime(at: string): string {
-  return at ? at.slice(11, 19) : '--';
+  return at ? at.slice(11, 19) : '--:--:--';
 }
 
 export default function App() {
   const { data, error } = useSnapshot();
   const periodCfg = usePeriodConfig();
   const [cfgDraft, setCfgDraft] = useState<PeriodConfig | null>(null);
-  const [indicatorsDraft, setIndicatorsDraft] = useState<IndicatorConfig | null>(null);
-  const indicatorsTouched = useRef(false);
   const [selected, setSelected] = useState<TickerRow | null>(null);
-  const [logFilter, setLogFilter] = useState('全部');
-  const [toast, setToast] = useState<string | null>(null);
+  const [logFilter, setLogFilter] = useState<string>('全部');
+  const [toast, setToast] = useState<{ msg: string; tone: 'ok' | 'err' } | null>(null);
   const [sessionMode, setSessionMode] = useState<string | null>(null);
   const [clock, setClock] = useState('');
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'monitor' | 'push' | 'logs' | 'config'>('monitor');
-  const [alerts, setAlerts] = useState<Record<string, { alarm: boolean; periods: Record<string, string[]>; indicator_ids: string[] }>>({});
-  const alertsTouched = useRef(false);
-  const [watchlist, setWatchlist] = useState<string[]>([]);
-  const watchlistTouched = useRef(false);
+  const [activeTab, setActiveTab] = useState<'monitor' | 'logs' | 'config'>('monitor');
+  const { draft: alerts, edit: editAlerts } = useTouchedDraft(
+    data?.alerts,
+    {} as Record<string, { alarm: boolean; periods: Record<string, Record<string, string[]>> }>
+  );
+  const { draft: watchlist, edit: editWatchlist } = useTouchedDraft(data?.watchlist, [] as string[]);
   const [newTicker, setNewTicker] = useState('');
+  const [retrying, setRetrying] = useState(false);
 
-  const refreshSessionMode = () => invoke<string>('get_session_mode').then(setSessionMode).catch(() => {});
-  useEffect(() => { refreshSessionMode(); }, []);
+  const notify = (msg: string, tone: 'ok' | 'err' = 'ok') => setToast({ msg, tone });
+
+  const refreshSessionMode = () =>
+    invoke<string>('get_session_mode')
+      .then(setSessionMode)
+      .catch(() => {});
+
   useEffect(() => {
-    const tick = () => setClock(new Intl.DateTimeFormat('zh-CN', {
-      timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-    }).format(new Date()));
+    refreshSessionMode();
+  }, []);
+
+  useEffect(() => {
+    const tick = () =>
+      setClock(
+        new Intl.DateTimeFormat('zh-CN', {
+          timeZone: 'Asia/Shanghai',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        }).format(new Date())
+      );
     tick();
     const t = window.setInterval(tick, 1000);
     return () => window.clearInterval(t);
   }, []);
+
   useEffect(() => {
     if (periodCfg.config) setCfgDraft(JSON.parse(JSON.stringify(periodCfg.config)));
   }, [periodCfg.config]);
-  // 首次从快照初始化；用户编辑过之后以草稿为准，不再被 3 秒轮询的旧快照覆盖。
-  useEffect(() => {
-    if (data && !indicatorsTouched.current) setIndicatorsDraft(JSON.parse(JSON.stringify(data.indicators ?? { indicators: [] })));
-  }, [data?.indicators]);
+
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 3200);
+    const t = window.setTimeout(() => setToast(null), 3000);
     return () => window.clearTimeout(t);
   }, [toast]);
-  // 首次从快照初始化；用户点过之后以 UI 状态为准，不再被 3 秒轮询的旧快照覆盖。
+
   useEffect(() => {
-    if (data && !alertsTouched.current) setAlerts(data.alerts ?? {});
-    if (data && !watchlistTouched.current) setWatchlist(data.watchlist ?? []);
-  }, [data]);
+    if (data && data.connState !== 'failed') setRetrying(false);
+  }, [data?.connState]);
 
-  // 指标库草稿：所有编辑都走这里，统一标记「用户已动过」，挡住轮询覆盖。
-  const editIndicators = (next: IndicatorConfig) => {
-    indicatorsTouched.current = true;
-    setIndicatorsDraft(next);
-  };
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelected(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected]);
 
-  const toggleIndicator = async (ticker: string, indicatorId: string) => {
-    alertsTouched.current = true;
+  const configDirty = useMemo(() => {
+    if (!cfgDraft || !periodCfg.config) return false;
+    return JSON.stringify(cfgDraft) !== JSON.stringify(periodCfg.config);
+  }, [cfgDraft, periodCfg.config]);
+
+  const toggleIndicator = async (ticker: string, groupId: string, period: string, indicatorId: string) => {
+    const prev = alerts;
     const next = JSON.parse(JSON.stringify(alerts)) as typeof alerts;
-    const entry = next[ticker] ?? { alarm: false, periods: {}, indicator_ids: [] };
-    const ids = new Set(entry.indicator_ids ?? []);
-    const turningOn = !ids.has(indicatorId);
-    if (turningOn) ids.add(indicatorId); else ids.delete(indicatorId);
-    entry.indicator_ids = [...ids];
-    next[ticker] = entry;
-    setAlerts(next); // 乐观更新
+    const entry = next[ticker] ?? { alarm: false, periods: {} };
+    const groups = { ...entry.periods };
+    const ps = { ...(groups[groupId] ?? {}) };
+    const ids = [...(ps[period] ?? [])];
+    const turningOn = !ids.includes(indicatorId);
+    if (turningOn) {
+      ids.push(indicatorId);
+    } else {
+      const i = ids.indexOf(indicatorId);
+      if (i >= 0) ids.splice(i, 1);
+    }
+    if (ids.length === 0) delete ps[period];
+    else ps[period] = ids;
+    if (Object.keys(ps).length === 0) delete groups[groupId];
+    else groups[groupId] = ps;
+    entry.periods = groups;
+    if (entry.alarm === false && Object.keys(groups).length === 0) delete next[ticker];
+    else next[ticker] = entry;
+
+    editAlerts(next);
     try {
       await invoke('set_alerts', { alerts: next });
-      setToast(`${ticker} 指标 ${indicatorId} 已${turningOn ? '加上' : '去掉'}`);
+      notify(`${ticker} · ${periodLabel(period)} · ${indicatorId} 已${turningOn ? '添加' : '移除'}`);
     } catch (e) {
-      setAlerts(alerts); // 失败回滚
-      setToast(`保存失败: ${e instanceof Error ? e.message : String(e)}`);
+      editAlerts(prev);
+      notify(`保存失败: ${e instanceof Error ? e.message : String(e)}`, 'err');
     }
   };
 
   if (!data) {
     return (
-      <div className="min-h-screen bg-[#0B0E14] text-gray-300 flex items-center justify-center font-mono text-sm">
-        <div className="text-center space-y-3">
+      <div className="min-h-screen bg-[#090C12] text-slate-300 flex items-center justify-center font-mono text-sm p-6">
+        <div className="max-w-sm w-full rounded-xl border border-slate-800 bg-[#0F1420] p-6 text-center space-y-3 shadow-2xl">
           <div className="flex items-center justify-center gap-2 text-rose-400">
-            <WifiOff className="w-5 h-5" /><span>连不上信号引擎</span>
+            <WifiOff className="w-5 h-5" />
+            <span className="font-semibold">连不上信号引擎</span>
           </div>
-          <p className="text-gray-500 text-xs">{error ?? '加载中…'}</p>
+          <p className="text-slate-500 text-xs break-all">{error ?? '正在等待快照推送…'}</p>
         </div>
       </div>
     );
@@ -123,9 +203,9 @@ export default function App() {
   const snap: Snapshot = data;
   const cm = connMeta[snap.connState] ?? connMeta.failed;
   const cfg = periodCfg.config;
-  const cols = cfg?.groups.flatMap((g) => g.members.map((m) => ({ group: g.id, period: m.period }))) ?? [];
+  const cols =
+    cfg?.groups.flatMap((g) => g.members.map((m) => ({ group: g.id, period: m.period, enabled: m.enabled }))) ?? [];
 
-  // 告警按北京时间自然日分块：今天/昨天展开，更早折叠进历史。
   const byDay = new Map<string, DiscordMessage[]>();
   for (const m of snap.messages) {
     const day = m.signalTime.slice(0, 10);
@@ -140,411 +220,712 @@ export default function App() {
   const historyDays = days.filter((d) => d !== today && d !== yesterday);
   const historyCount = historyDays.reduce((n, d) => n + byDay.get(d)!.length, 0);
 
-  const toggleAlert = async (ticker: string, groupId: string, period: string) => {
-    alertsTouched.current = true;
-    const next = JSON.parse(JSON.stringify(alerts)) as typeof alerts;
-    const entry = next[ticker] ?? { alarm: false, periods: {}, indicator_ids: ['cd_daily_trend'] };
-    const groups = { ...entry.periods };
-    const cur = new Set(groups[groupId] ?? []);
-    const turningOn = !cur.has(period);
-    if (turningOn) cur.add(period); else cur.delete(period);
-    if (cur.size === 0) delete groups[groupId]; else groups[groupId] = [...cur];
-    entry.periods = groups;
-    if (entry.alarm === false && Object.keys(groups).length === 0) delete next[ticker];
-    else next[ticker] = entry;
-    setAlerts(next); // 乐观更新
-    try {
-      await invoke('set_alerts', { alerts: next });
-      setToast(`${ticker} ${periodLabel(period)} 周期已${turningOn ? '加上' : '去掉'}`);
-    } catch (e) {
-      setAlerts(alerts); // 失败回滚
-      setToast(`保存失败: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  };
+  const todayAlertCount = byDay.get(today)?.length ?? 0;
+  const activeAlarmCount = Object.values(alerts).filter((a) => a?.alarm).length;
+  const failedPushCount = snap.tickers.filter((t) => t.alertStatus === 'push_failed').length;
 
   const toggleAlarm = async (ticker: string) => {
-    alertsTouched.current = true;
+    const prev = alerts;
     const next = JSON.parse(JSON.stringify(alerts)) as typeof alerts;
-    const entry = next[ticker] ?? { alarm: false, periods: {}, indicator_ids: ['cd_daily_trend'] };
+    const entry = next[ticker] ?? { alarm: false, periods: {} };
     entry.alarm = !entry.alarm;
     const turningOn = entry.alarm;
     next[ticker] = entry;
-    setAlerts(next); // 乐观更新
+    editAlerts(next);
     try {
       await invoke('set_alerts', { alerts: next });
-      setToast(`${ticker} 闹钟已${turningOn ? '开启' : '关闭'}`);
+      notify(`${ticker} Discord 闹钟已${turningOn ? '开启' : '关闭'}`);
     } catch (e) {
-      setAlerts(alerts); // 失败回滚
-      setToast(`保存失败: ${e instanceof Error ? e.message : String(e)}`);
+      editAlerts(prev);
+      notify(`保存失败: ${e instanceof Error ? e.message : String(e)}`, 'err');
     }
   };
 
   const saveWatchlist = async (next: string[]) => {
-    watchlistTouched.current = true;
-    setWatchlist(next);
+    const prev = watchlist;
+    editWatchlist(next);
     try {
       await invoke('set_watchlist', { watchlist: next });
-      setToast('标的清单已更新 · 下一轮扫描生效');
+      notify('标的清单已更新 · 下一轮扫描生效');
     } catch (e) {
-      setToast(`保存失败: ${e instanceof Error ? e.message : String(e)}`);
+      editWatchlist(prev);
+      notify(`保存失败: ${e instanceof Error ? e.message : String(e)}`, 'err');
     }
   };
+
   const addTicker = () => {
     const t = newTicker.trim().toUpperCase();
     if (!t) return;
-    if (watchlist.some((w) => w.toUpperCase() === t)) { setToast(`${t} 已在清单`); return; }
+    if (watchlist.some((w) => w.toUpperCase() === t)) {
+      notify(`${t} 已在监控清单中`, 'err');
+      return;
+    }
     setNewTicker('');
     saveWatchlist([...watchlist, t]);
   };
+
   const removeTicker = (t: string) => saveWatchlist(watchlist.filter((w) => w !== t));
 
-  const renderAlert = (m: DiscordMessage) => (
-    <div key={m.id} className="px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono hover:bg-[#172033]">
-      <span className="text-gray-300">{m.signalTime.slice(11, 16)}</span>
-      <span className="font-bold text-white">{m.ticker}</span>
-      <span className="text-blue-300">{periodLabel(m.timeframe)}</span>
-      <span className="text-emerald-300">{m.indicatorLabel}</span>
-      {m.status === 'failed' && <span className="text-rose-400 text-[10px]">推送失败</span>}
-    </div>
-  );
+  const filteredLogs =
+    logFilter === '全部' ? snap.logs : snap.logs.filter((l) => l.bucket === logFilter);
+
+  const renderAlert = (m: DiscordMessage) => {
+    const failed = m.status === 'failed';
+    return (
+      <div
+        key={m.id}
+        className={`px-3.5 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono tabular-nums transition-colors ${
+          failed ? 'bg-rose-500/5 hover:bg-rose-500/10' : 'hover:bg-slate-800/50'
+        }`}
+      >
+        <span className="text-slate-400">{m.signalTime.slice(11, 16)}</span>
+        <span className="font-semibold text-white">{m.ticker}</span>
+        <span className="px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 text-[10px]">
+          {periodLabel(m.timeframe)}
+        </span>
+        <span className="text-emerald-300">{m.indicatorLabel}</span>
+        {failed && (
+          <span className="ml-auto px-1.5 py-0.5 rounded border border-rose-500/30 bg-rose-500/15 text-rose-300 text-[10px]">
+            推送失败
+          </span>
+        )}
+      </div>
+    );
+  };
 
   const alertGroup = (day: string) => (
     <div key={day}>
-      <div className="px-3 py-1 text-[10px] font-mono text-gray-500 bg-[#0B0E14]/60 border-y border-[#1F2937]">{day}</div>
-      <div className="divide-y divide-[#1F2937]/60">{byDay.get(day)!.slice().sort((a, b) => b.signalTime.localeCompare(a.signalTime)).map(renderAlert)}</div>
+      <div className="px-3.5 py-1 text-[10px] font-mono tabular-nums text-slate-400 bg-[#090C12]/80 border-y border-slate-800/80 flex items-center justify-between">
+        <span>{day}</span>
+        <span>{byDay.get(day)!.length} 条</span>
+      </div>
+      <div className="divide-y divide-slate-800/60">
+        {byDay
+          .get(day)!
+          .slice()
+          .sort((a, b) => b.signalTime.localeCompare(a.signalTime))
+          .map(renderAlert)}
+      </div>
     </div>
   );
 
   return (
-    <div className="min-h-screen bg-[#0B0E14] text-gray-200 font-sans">
+    <div className="h-screen flex flex-col bg-[#090C12] text-slate-200 font-sans overflow-hidden select-none">
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-lg bg-[#111622] border border-emerald-500/40 shadow-2xl flex items-center gap-2 text-xs font-mono text-emerald-300">
-          <CheckCircle2 className="w-4 h-4 shrink-0" />{toast}
+        <div
+          className={`fixed bottom-5 right-5 z-50 px-3.5 py-2 rounded-lg border shadow-2xl flex items-center gap-2 text-xs font-mono ${
+            toast.tone === 'err'
+              ? 'bg-[#190F14] border-rose-500/40 text-rose-200'
+              : 'bg-[#0F1722] border-emerald-500/40 text-emerald-200'
+          }`}
+        >
+          {toast.tone === 'err' ? (
+            <AlertOctagon className="w-4 h-4 shrink-0 text-rose-400" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+          )}
+          <span>{toast.msg}</span>
         </div>
       )}
 
-      <header className="sticky top-0 z-30 bg-[#0B0E14]/95 backdrop-blur border-b border-[#1F2937] px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400 font-mono font-bold text-sm">CD</div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-sm font-semibold text-white">CD buy 盘中提醒</h1>
-            </div>
-            <div className="flex items-center gap-1.5 mt-0.5">
-              <span className="text-[10px] font-mono text-gray-500">口径</span>
-              {SESSION_MODES.map((m) => {
-                const active = (sessionMode ?? snap.sessionMode) === m.id;
-                return (
-                  <button key={m.id}
-                    onClick={async () => {
-                      try {
-                        await invoke('set_session_mode', { mode: m.id });
-                        await refreshSessionMode();
-                        setToast(`已切到 ${m.label} · 下一轮扫描起生效`);
-                      } catch (e) { setToast(`切换失败: ${e instanceof Error ? e.message : String(e)}`); }
-                    }}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono border transition ${active ? 'bg-blue-500/20 border-blue-500/50 text-blue-300' : 'bg-[#0B0E14] border-[#1F2937] text-gray-500 hover:text-gray-300'}`}
-                  >{m.label}</button>
-                );
-              })}
+      {/* 顶部栏 */}
+      <header className="shrink-0 z-30 bg-[#0B0F18]/95 backdrop-blur border-b border-slate-800/90 px-4 py-2 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-300 font-mono font-bold text-xs shrink-0">
+            CD
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h1 className="text-sm font-semibold text-white tracking-tight">CD buy 盘中提醒</h1>
+              <div className="inline-flex items-center rounded-md bg-[#090C12] border border-slate-800 p-0.5">
+                {SESSION_MODES.map((m) => {
+                  const active = (sessionMode ?? snap.sessionMode) === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await invoke('set_session_mode', { mode: m.id });
+                          await refreshSessionMode();
+                          notify(`已切到 ${m.label} · 下一轮扫描生效`);
+                        } catch (e) {
+                          notify(`切换失败: ${e instanceof Error ? e.message : String(e)}`, 'err');
+                        }
+                      }}
+                      className={`px-2 py-0.5 rounded text-[10px] font-mono transition ${
+                        active
+                          ? 'bg-sky-500/20 text-sky-200 border border-sky-500/40'
+                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-mono ${cm.cls}`}>
-            <span className="w-1.5 h-1.5 rounded-full bg-current" />{cm.label}
+
+        <div className="flex items-center gap-2 shrink-0">
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-mono ${cm.cls}`}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${cm.dot}`} />
+            {cm.label}
           </span>
-          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#111622] border border-[#1F2937] text-[11px] font-mono text-gray-300"><Clock className="w-3 h-3 text-emerald-400" />{clock}</span>
+
+          {snap.connState === 'failed' && (
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={async () => {
+                if (retrying) return;
+                setRetrying(true);
+                try {
+                  await invoke('restart_engine');
+                  notify('正在尝试重启信号引擎…');
+                } catch (e) {
+                  setRetrying(false);
+                  notify(`重试失败: ${e instanceof Error ? e.message : String(e)}`, 'err');
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-rose-500/40 bg-rose-500/10 text-rose-200 text-[11px] font-mono hover:bg-rose-500/20 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${retrying ? 'animate-spin' : ''}`} />
+              {retrying ? '重试中…' : '重试'}
+            </button>
+          )}
+
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0F1420] border border-slate-800 text-[11px] font-mono tabular-nums text-slate-200">
+            <Clock className="w-3.5 h-3.5 text-emerald-400" />
+            <span>{clock || '--:--:--'}</span>
+            <span className="text-[10px] text-slate-500">BJT</span>
+          </div>
         </div>
       </header>
 
       <div className="flex flex-1 min-h-0">
-        <aside className="w-16 md:w-44 shrink-0 bg-[#111622] border-r border-[#1F2937] py-3">
-          <nav className="space-y-1 px-2">
-            {([
-              { id: 'monitor', label: '盘中监控', icon: Activity },
-              { id: 'push', label: '推送记录', icon: MessageSquare },
-              { id: 'logs', label: '运行日志', icon: Terminal },
-              { id: 'config', label: '周期配置', icon: Settings2 },
-            ] as const).map((t) => {
+        {/* 侧边导航 */}
+        <aside className="w-14 md:w-44 shrink-0 bg-[#0B0F18] border-r border-slate-800/90 py-3 px-2 flex flex-col justify-between">
+          <nav className="space-y-1">
+            {(
+              [
+                { id: 'monitor', label: '盘中监控', icon: Activity, badge: todayAlertCount || undefined },
+                { id: 'logs', label: '运行日志', icon: Terminal, badge: undefined },
+                { id: 'config', label: '周期配置', icon: Settings2, badge: configDirty ? '改' : undefined },
+              ] as const
+            ).map((t) => {
               const Icon = t.icon;
               const active = activeTab === t.id;
               return (
-                <button key={t.id} onClick={() => setActiveTab(t.id)}
-                  className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium transition ${active ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-gray-400 hover:bg-[#1A2233] border border-transparent'}`}>
-                  <Icon className="w-4 h-4" /><span className="hidden md:inline">{t.label}</span>
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setActiveTab(t.id)}
+                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs font-medium transition ${
+                    active
+                      ? 'bg-emerald-500/15 text-emerald-200 border border-emerald-500/35'
+                      : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200 border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="hidden md:inline">{t.label}</span>
+                  </span>
+                  {t.badge !== undefined && (
+                    <span
+                      className={`hidden md:inline-flex px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums ${
+                        active ? 'bg-emerald-500/25 text-emerald-200' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {t.badge}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </nav>
-        </aside>
-        <main className="flex-1 min-w-0 p-3 space-y-3 max-w-6xl mx-auto">
-        {activeTab === 'monitor' && (
-          <>
-        {/* 告警 */}
-        <section className="bg-[#111622] border border-[#1F2937] rounded-xl overflow-hidden">
-          <div className="px-3 py-2 border-b border-[#1F2937] flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-white">告警</h2>
-            <span className="text-[10px] font-mono text-gray-500">北京时间 · 近两天</span>
+
+          <div className="hidden md:block px-2.5 py-2 rounded-lg bg-[#090C12] border border-slate-800/80 text-[10px] font-mono tabular-nums text-slate-500 space-y-0.5">
+            <div>2104: {farmTime(snap.farmMarketAt)}</div>
+            <div>2106: {farmTime(snap.farmHistoricalAt)}</div>
           </div>
-          {recentDays.length === 0 && historyDays.length === 0 ? (
-            <div className="p-8 text-center text-xs font-mono text-gray-500">暂无告警</div>
-          ) : (
+        </aside>
+
+        {/* 主内容 */}
+        <main className="flex-1 min-w-0 p-4 space-y-4 overflow-y-auto">
+          {activeTab === 'monitor' && (
             <>
-              {recentDays.map(alertGroup)}
-              {historyDays.length > 0 && (
-                <div>
-                  <button onClick={() => setHistoryOpen(!historyOpen)} className="w-full px-3 py-2 text-left text-[11px] font-mono text-gray-400 hover:bg-[#172033] flex items-center gap-2">
-                    <ChevronDown className={`w-3.5 h-3.5 transition ${historyOpen ? 'rotate-180' : ''}`} />
-                    历史 ({historyCount} 条) · 点开查看
-                  </button>
-                  {historyOpen && historyDays.map(alertGroup)}
+              {/* 概览条 */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                <StatCard label="监控标的" value={snap.tickers.length} />
+                <StatCard label="已启闹钟" value={activeAlarmCount} tone="amber" />
+                <StatCard label="今日告警" value={todayAlertCount} tone="emerald" />
+                <StatCard label="推送异常" value={failedPushCount} tone={failedPushCount ? 'rose' : 'default'} />
+              </div>
+
+              {/* 告警记录 */}
+              <section className="bg-[#0F1420] border border-slate-800/90 rounded-xl overflow-hidden">
+                <div className="px-3.5 py-2.5 border-b border-slate-800/90 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-xs font-semibold text-white tracking-wide">告警记录</h2>
+                    <span className="text-[10px] font-mono text-slate-500">近两天展开 · 更早折叠</span>
+                  </div>
+                  <span className="text-[10px] font-mono tabular-nums text-slate-400">
+                    共 {snap.messages.length} 条
+                  </span>
                 </div>
-              )}
+
+                {recentDays.length === 0 && historyDays.length === 0 ? (
+                  <div className="py-8 text-center text-xs font-mono text-slate-500">暂无告警推送</div>
+                ) : (
+                  <>
+                    {recentDays.map(alertGroup)}
+                    {historyDays.length > 0 && (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setHistoryOpen((v) => !v)}
+                          className="w-full px-3.5 py-2 text-left text-[11px] font-mono text-slate-400 hover:bg-slate-800/50 flex items-center gap-2 border-t border-slate-800/80"
+                        >
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 transition-transform ${historyOpen ? 'rotate-180' : ''}`}
+                          />
+                          历史记录 ({historyCount} 条)
+                        </button>
+                        {historyOpen && historyDays.map(alertGroup)}
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+
+              {/* 标的矩阵 */}
+              <section className="bg-[#0F1420] border border-slate-800/90 rounded-xl overflow-hidden">
+                <div className="px-3.5 py-2.5 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-xs font-semibold text-white tracking-wide">标的矩阵 · 指标订阅与闹钟</h2>
+                    <p className="text-[10px] font-mono text-slate-500 mt-0.5">
+                      铃铛控制 Discord 推送；周期格内管理指标与拉取状态（点击票名查看详情）
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={newTicker}
+                      onChange={(e) => setNewTicker(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') addTicker();
+                      }}
+                      placeholder="添加代码 如 MSFT"
+                      className="w-32 px-2.5 py-1.5 rounded-md bg-[#090C12] border border-slate-800 text-xs font-mono text-white placeholder-slate-600 focus:border-emerald-500/60 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={addTicker}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-mono transition"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      添加
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-[11px] font-mono tabular-nums">
+                    <thead>
+                      <tr className="bg-[#090C12] text-slate-400 border-b border-slate-800">
+                        <th className="sticky left-0 z-20 bg-[#090C12] py-2 px-3 border-r border-slate-800/80">
+                          标的
+                        </th>
+                        {cfg?.groups.map((g) => (
+                          <th
+                            key={g.id}
+                            colSpan={g.members.length}
+                            className="py-1.5 px-2 text-center border-r border-slate-800/80 text-sky-300"
+                          >
+                            {g.id} 组 {!g.enabled && <span className="text-slate-500">(停用)</span>}
+                          </th>
+                        ))}
+                        <th className="py-2 px-3 text-right border-r border-slate-800/80">状态</th>
+                        <th className="py-2 px-2.5 text-center text-amber-300">操作</th>
+                      </tr>
+                      <tr className="bg-[#090C12]/90 text-slate-500 border-b border-slate-800">
+                        <th className="sticky left-0 z-20 bg-[#090C12] py-1 px-3 border-r border-slate-800/80" />
+                        {cols.map((c) => (
+                          <th
+                            key={`${c.group}-${c.period}`}
+                            className={`py-1 px-2 text-center border-r border-slate-800/60 ${
+                              c.enabled ? 'text-slate-300' : 'text-slate-600 line-through'
+                            }`}
+                          >
+                            {periodLabel(c.period)}
+                          </th>
+                        ))}
+                        <th className="py-1 px-3 border-r border-slate-800/80" />
+                        <th className="py-1 px-2.5" />
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {snap.tickers.map((t) => {
+                        const alarmOn = Boolean(alerts[t.symbol]?.alarm);
+                        return (
+                          <tr key={t.symbol} className="group hover:bg-slate-800/35 transition-colors">
+                            <td className="sticky left-0 z-10 bg-[#0F1420] group-hover:bg-[#151D2E] py-2 px-3 font-bold text-white whitespace-nowrap border-r border-slate-800/80">
+                              <button
+                                type="button"
+                                onClick={() => setSelected(t)}
+                                className="hover:text-emerald-300 transition text-left"
+                              >
+                                {t.symbol}
+                              </button>
+                            </td>
+
+                            {cols.map((c) => {
+                              const selectedIds = alerts[t.symbol]?.periods?.[c.group]?.[c.period] ?? [];
+                              const selectedInds = selectedIds
+                                .map((id) => snap.indicators?.indicators.find((i) => i.id === id))
+                                .filter((i): i is NonNullable<typeof i> => Boolean(i));
+                              const available = (snap.indicators?.indicators ?? []).filter(
+                                (i) => !selectedIds.includes(i.id)
+                              );
+                              const bars = t.barCounts?.[c.period] ?? '—';
+                              const bad = /缺口|无权限|无数据|失败/.test(bars);
+
+                              return (
+                                <td
+                                  key={`${c.group}-${c.period}`}
+                                  className="py-1.5 px-2 text-center border-r border-slate-800/60 align-top min-w-[96px]"
+                                >
+                                  <div className="flex flex-wrap gap-1 justify-center items-center">
+                                    {selectedInds.map((ind) => (
+                                      <span
+                                        key={ind.id}
+                                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border bg-sky-500/15 border-sky-500/40 text-sky-200 text-[10px]"
+                                        title={ind.label}
+                                      >
+                                        {ind.label}
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleIndicator(t.symbol, c.group, c.period, ind.id)}
+                                          title={`移除 ${ind.label}`}
+                                          className="text-sky-300/70 hover:text-rose-300 ml-0.5"
+                                        >
+                                          <X className="w-2.5 h-2.5" />
+                                        </button>
+                                      </span>
+                                    ))}
+                                    {available.length > 0 && (
+                                      <select
+                                        value=""
+                                        onChange={(e) => {
+                                          if (e.target.value) {
+                                            toggleIndicator(t.symbol, c.group, c.period, e.target.value);
+                                          }
+                                        }}
+                                        title="添加指标"
+                                        className="px-1 py-0.5 rounded border border-slate-800 bg-[#090C12] text-slate-400 text-[10px] outline-none hover:border-slate-600"
+                                      >
+                                        <option value="" disabled>
+                                          +
+                                        </option>
+                                        {available.map((ind) => (
+                                          <option key={ind.id} value={ind.id}>
+                                            {ind.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    )}
+                                  </div>
+                                  <div
+                                    className={`mt-1 text-[9px] ${
+                                      bad
+                                        ? 'text-rose-400'
+                                        : bars === '—'
+                                          ? 'text-slate-600'
+                                          : 'text-emerald-300/90'
+                                    }`}
+                                  >
+                                    {bars}
+                                  </div>
+                                </td>
+                              );
+                            })}
+
+                            <td className="py-2 px-3 text-right border-r border-slate-800/80 whitespace-nowrap">
+                              <StatusBadge s={t.alertStatus} />
+                            </td>
+
+                            <td className="py-1.5 px-2.5 text-center whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleAlarm(t.symbol)}
+                                  title={alarmOn ? '关闭 Discord 闹钟' : '开启 Discord 闹钟'}
+                                  className={`p-1.5 rounded-md border transition ${
+                                    alarmOn
+                                      ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                                      : 'border-slate-800 text-slate-500 hover:text-slate-300 hover:border-slate-700'
+                                  }`}
+                                >
+                                  <Bell className={`w-3.5 h-3.5 ${alarmOn ? 'fill-amber-300' : ''}`} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeTicker(t.symbol)}
+                                  title="从监控清单移除"
+                                  className="p-1.5 rounded-md border border-slate-800 text-slate-500 hover:text-rose-300 hover:border-rose-500/40 hover:bg-rose-500/10 transition"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
             </>
           )}
-        </section>
 
-        {/* 标的 · 闹钟开关 + 行内周期 */}
-        <section className="bg-[#111622] border border-[#1F2937] rounded-xl overflow-hidden">
-          <div className="px-3 py-2 border-b border-[#1F2937]">
-            <div className="flex items-center justify-between flex-wrap gap-2">
-              <div>
-                <h2 className="text-sm font-semibold text-white">标的 · 🔔 闹钟 + 周期</h2>
-                <p className="text-[10px] font-mono text-gray-500 mt-0.5">铃铛亮 = 命中推 Discord；周期勾 = 拉该周期数据。互不绑定</p>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <input value={newTicker} onChange={(e) => setNewTicker(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') addTicker(); }} placeholder="加股票 如 MSFT" className="w-28 px-2 py-1 rounded bg-[#0B0E14] border border-[#1F2937] text-[11px] font-mono text-white placeholder-gray-600 focus:border-emerald-500/50 outline-none" />
-                <button onClick={addTicker} className="px-2 py-1 rounded bg-emerald-600 text-white text-[11px] font-mono">+</button>
-              </div>
-            </div>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-[11px] font-mono">
-              <thead>
-                <tr className="bg-[#0B0E14] text-gray-400 border-b border-[#1F2937]">
-                  <th className="py-1.5 px-3">票</th>
-                  <th className="py-1.5 px-2 text-center border-l border-[#1F2937] text-amber-300">🔔</th>
-                  <th className="py-1 px-2 text-center border-l border-[#1F2937] text-blue-300">指标</th>
-                  {cfg?.groups.map((g) => (
-                    <th key={g.id} colSpan={g.members.length} className="py-1 px-2 text-center border-l border-[#1F2937] text-blue-300">{g.id} 组</th>
+          {activeTab === 'logs' && (
+            <section className="bg-[#0F1420] border border-slate-800/90 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-3">
+                  <h2 className="text-xs font-semibold text-white tracking-wide">运行日志</h2>
+                  <span className="text-[10px] font-mono tabular-nums text-slate-500">
+                    farm 2104: {farmTime(snap.farmMarketAt)} · 2106: {farmTime(snap.farmHistoricalAt)}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {LOG_BUCKETS.map((b) => (
+                    <button
+                      key={b}
+                      type="button"
+                      onClick={() => setLogFilter(b)}
+                      className={`px-2 py-1 rounded text-[10px] font-mono border transition ${
+                        logFilter === b
+                          ? 'bg-sky-500/20 border-sky-500/40 text-sky-200'
+                          : 'border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {b}
+                    </button>
                   ))}
-                  <th className="py-1.5 px-3 text-right border-l border-[#1F2937]">状态</th>
-                </tr>
-                <tr className="bg-[#0B0E14] text-gray-500 border-b border-[#1F2937]">
-                  <th className="py-1 px-3" />
-                  <th className="py-1 px-2 text-center border-l border-[#1F2937]/60" />
-                  <th className="py-1 px-2 text-center border-l border-[#1F2937]/60" />
-                  {cols.map((c) => <th key={`${c.group}-${c.period}`} className="py-1 px-2 text-center border-l border-[#1F2937]/60">{periodLabel(c.period)}</th>)}
-                  <th className="py-1 px-3" />
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#1F2937]/70">
-                {snap.tickers.map((t) => (
-                  <tr key={t.symbol} className="hover:bg-[#172033]">
-                    <td className="py-1.5 px-3 font-bold text-white whitespace-nowrap">
-                      <span className="cursor-pointer" onClick={() => setSelected(t)}>{t.symbol}</span>
-                      <button onClick={() => removeTicker(t.symbol)} title="从清单删除" className="ml-2 text-gray-600 hover:text-rose-400 font-normal">×</button>
-                    </td>
-                    <td className="py-1 px-2 text-center border-l border-[#1F2937]/60">
-                      <button onClick={() => toggleAlarm(t.symbol)} title="闹钟：命中是否推 Discord"
-                        className={`p-1 rounded transition ${alerts[t.symbol]?.alarm ? 'text-amber-300' : 'text-transparent hover:text-gray-600'}`}>
-                        <Bell className={`w-3.5 h-3.5 ${alerts[t.symbol]?.alarm ? 'fill-amber-300' : ''}`} />
-                      </button>
-                    </td>
-                    <td className="py-1 px-2 text-center border-l border-[#1F2937]/60">
-                      <div className="flex flex-wrap gap-1 justify-center">
-                        {(snap.indicators?.indicators ?? []).map((ind) => {
-                          const on = (alerts[t.symbol]?.indicator_ids ?? []).includes(ind.id);
-                          return (
-                            <button key={ind.id} onClick={() => toggleIndicator(t.symbol, ind.id)} title={ind.label}
-                              className={`px-1.5 py-0.5 rounded border text-[10px] transition ${on ? 'bg-blue-500/20 border-blue-500/50 text-blue-300' : 'bg-[#0B0E14] border-[#1F2937] text-gray-600 hover:text-gray-400'}`}>
-                              {ind.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </td>
-                    {cols.map((c) => {
-                      const on = (alerts[t.symbol]?.periods?.[c.group] ?? []).includes(c.period);
-                      return (
-                        <td key={`${c.group}-${c.period}`} className="py-1 px-2 text-center border-l border-[#1F2937]/60">
-                          <button onClick={() => toggleAlert(t.symbol, c.group, c.period)} className={`px-2 py-0.5 rounded border transition ${on ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300' : 'bg-[#0B0E14] border-[#1F2937] text-gray-600 hover:text-gray-400'}`}>
-                            {on ? '✓' : '□'}
-                          </button>
-                        </td>
-                      );
-                    })}
-                    <td className="py-1.5 px-3 text-right border-l border-[#1F2937]"><StatusBadge s={t.alertStatus} /></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-
-        {/* 扫描进度 */}
-        <ProgressCard snap={snap} cfg={cfg} />
-
-          </>
-        )}
-
-        {activeTab === 'push' && (
-          <section className="bg-[#111622] border border-[#1F2937] rounded-xl overflow-hidden">
-            <div className="px-3 py-2 border-b border-[#1F2937]">
-              <h2 className="text-sm font-semibold text-white">推送记录 · 全部</h2>
-              <p className="text-[10px] font-mono text-gray-500 mt-0.5">全部已推历史，按日倒序 · 北京时间</p>
-            </div>
-            {days.length === 0 ? (
-              <div className="p-8 text-center text-xs font-mono text-gray-500">暂无推送</div>
-            ) : days.map(alertGroup)}
-          </section>
-        )}
-
-        {activeTab === 'logs' && (
-          <section className="bg-[#111622] border border-[#1F2937] rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#1F2937] flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-3">
-                <h2 className="text-sm font-semibold text-white">运行日志</h2>
-                <span className="hidden md:inline text-[10px] font-mono text-gray-500">farm 2104:{farmTime(snap.farmMarketAt)} / 2106:{farmTime(snap.farmHistoricalAt)}</span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {['全部', 'Fatal', 'Recoverable', 'NoData', 'Warn', 'Info', 'Unknown'].map((b) => (
-                  <button key={b} onClick={() => setLogFilter(b)} className={`px-2 py-1 rounded text-[10px] font-mono border ${logFilter === b ? 'bg-blue-500/20 border-blue-500/50 text-blue-300' : 'border-[#1F2937] text-gray-400'}`}>{b}</button>
-                ))}
-              </div>
-            </div>
-            <div className="p-3 space-y-1 font-mono text-[11px] max-h-[65vh] overflow-y-auto bg-[#0B0E14]">
-              {(logFilter === '全部' ? snap.logs : snap.logs.filter((l) => l.bucket === logFilter)).map((l) => (
-                <div key={l.id} className="flex gap-2 px-2 py-1 rounded hover:bg-[#111622]">
-                  <span className="text-gray-500 shrink-0">{l.ts}</span>
-                  <span className="text-gray-400 w-12 shrink-0">{l.code}</span>
-                  <span className="text-gray-200 break-all">{l.msg}</span>
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {activeTab === 'config' && (
-          <div className="space-y-3">
-            <div className="p-3 rounded-lg bg-[#111622] border border-[#1F2937]">
-              <div className="flex items-center justify-between mb-2">
-                <div>
-                  <h3 className="text-xs font-mono font-bold text-white">指标库（signals.json）</h3>
-                  <p className="text-[10px] font-mono text-gray-500">一条指标 = 一条完整判定；在标的那里选给哪只票用</p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button onClick={() => { indicatorsTouched.current = false; setIndicatorsDraft(JSON.parse(JSON.stringify(snap.indicators ?? { indicators: [] }))); }} className="px-2 py-1 rounded text-[10px] font-mono border border-[#1F2937] text-gray-400">撤销</button>
-                  <button onClick={async () => {
-                    if (!indicatorsDraft) return;
-                    if (indicatorsDraft.indicators.length === 0 && !window.confirm('当前无任何指标，将不会推送任何信号。确定保存？')) return;
-                    try {
-                      await invoke('set_indicators', { indicators: indicatorsDraft });
-                      setToast('指标库已保存 · 下一轮生效');
-                    } catch (e) { setToast(`保存失败: ${e instanceof Error ? e.message : String(e)}`); }
-                  }} className="px-2 py-1 rounded text-[10px] font-mono bg-emerald-600 text-white">保存指标库</button>
                 </div>
               </div>
-              {indicatorsDraft?.indicators.map((ind, ii) => (
-                <div key={ii} className="mb-2 p-2 rounded bg-[#0B0E14] border border-[#1F2937] space-y-2">
-                  <div className="flex items-center gap-2">
-                    <input value={ind.id} onChange={(e) => editIndicators({ ...indicatorsDraft!, indicators: indicatorsDraft!.indicators.map((x, i) => i === ii ? { ...x, id: e.target.value } : x) })} className="w-28 px-1.5 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[10px] font-mono text-gray-400" placeholder="id" />
-                    <input value={ind.label} onChange={(e) => editIndicators({ ...indicatorsDraft!, indicators: indicatorsDraft!.indicators.map((x, i) => i === ii ? { ...x, label: e.target.value } : x) })} className="flex-1 px-1.5 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[11px] font-mono text-emerald-300" placeholder="指标名（推送标题）" />
-                    <button onClick={() => editIndicators({ ...indicatorsDraft!, indicators: indicatorsDraft!.indicators.filter((_, i) => i !== ii) })} className="text-rose-400 text-[11px]">删</button>
-                  </div>
-                  <div className="pl-2 space-y-1">
-                    {ind.all.map((c, ci) => {
-                      const update = (next: SignalCondition) => editIndicators({
-                        ...indicatorsDraft!,
-                        indicators: indicatorsDraft!.indicators.map((x, i) => i === ii ? { ...x, all: x.all.map((y, j) => j === ci ? next : y) } : x),
-                      });
-                      const label = c.indicator === 'cd_buy' ? 'CD买入' : c.indicator === 'trend_up' ? '趋势在' : c.indicator === 'macd_cross' ? 'MACD金叉' : 'EMA靠近';
-                      return (
-                        <div key={ci} className="flex items-center gap-2 text-[10px] font-mono text-gray-300">
-                          <span className="text-blue-400">AND</span>
-                          <span className="flex-1">{label}</span>
-                          {c.indicator === 'trend_up' && (
-                            <input value={c.period} onChange={(e) => update({ indicator: 'trend_up', period: e.target.value })} placeholder="周期" className="w-14 px-1 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[10px] font-mono text-white" />
-                          )}
-                          {c.indicator === 'ema50_near' && (
-                            <>
-                              <input type="number" min="2" value={c.ema_n} onChange={(e) => update({ ...c, ema_n: Number(e.target.value) })} title="EMA周期" className="w-12 px-1 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[10px] font-mono text-white" />
-                              <input type="number" min="2" value={c.atr_n} onChange={(e) => update({ ...c, atr_n: Number(e.target.value) })} title="ATR周期" className="w-12 px-1 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[10px] font-mono text-white" />
-                              <input type="number" step="0.1" min="0.1" value={c.atr_mult} onChange={(e) => update({ ...c, atr_mult: Number(e.target.value) })} title="ATR倍数" className="w-12 px-1 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[10px] font-mono text-white" />
-                            </>
-                          )}
-                          <button onClick={() => editIndicators({ ...indicatorsDraft!, indicators: indicatorsDraft!.indicators.map((x, i) => i === ii ? { ...x, all: x.all.filter((_, j) => j !== ci) } : x) })} className="text-gray-600 hover:text-rose-400">×</button>
-                        </div>
-                      );
-                    })}
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {([
-                        { key: 'trend_up', label: '+ 趋势在' },
-                        { key: 'cd_buy', label: '+ CD买入' },
-                        { key: 'macd_cross', label: '+ MACD金叉' },
-                        { key: 'ema50_near', label: '+ EMA50靠近' },
-                      ] as const).map((opt) => (
-                        <button key={opt.key} onClick={() => {
-                          const cond: SignalCondition = opt.key === 'ema50_near'
-                            ? { indicator: 'ema50_near', ema_n: 50, atr_n: 14, atr_mult: 1.0 }
-                            : opt.key === 'trend_up'
-                            ? { indicator: 'trend_up', period: 'daily' }
-                            : opt.key === 'macd_cross'
-                            ? { indicator: 'macd_cross' }
-                            : { indicator: 'cd_buy' };
-                          editIndicators({ ...indicatorsDraft!, indicators: indicatorsDraft!.indicators.map((x, i) => i === ii ? { ...x, all: [...x.all, cond] } : x) });
-                        }} className="px-1.5 py-0.5 rounded text-[10px] font-mono border border-[#1F2937] text-gray-400 hover:text-emerald-300">{opt.label}</button>
-                      ))}
+              <div className="p-3 space-y-1 font-mono text-[11px] tabular-nums max-h-[68vh] overflow-y-auto bg-[#090C12]">
+                {filteredLogs.length === 0 ? (
+                  <div className="py-8 text-center text-slate-500">当前筛选下无日志</div>
+                ) : (
+                  filteredLogs.map((l) => (
+                    <div
+                      key={l.id}
+                      className="flex items-start gap-2.5 px-2 py-1 rounded hover:bg-[#0F1420]"
+                    >
+                      <span className="text-slate-500 shrink-0">{l.ts}</span>
+                      <span
+                        className={`px-1.5 py-0.2 rounded border text-[10px] shrink-0 ${
+                          bucketBadgeCls[l.bucket] ?? bucketBadgeCls.Unknown
+                        }`}
+                      >
+                        {l.code}
+                      </span>
+                      <span className="text-slate-200 break-all">{l.msg}</span>
                     </div>
+                  ))
+                )}
+              </div>
+            </section>
+          )}
+
+          {activeTab === 'config' && (
+            <div className="space-y-3 max-w-4xl">
+              <div className="p-3.5 rounded-xl bg-[#0F1420] border border-slate-800/90">
+                <h3 className="text-xs font-semibold text-white">内置指标</h3>
+                <p className="text-[11px] font-mono text-emerald-300/90 mt-1">
+                  {(snap.indicators?.indicators ?? []).map((i) => i.label).join(' · ') || '—'}
+                </p>
+                <p className="text-[10px] font-mono text-slate-500 mt-1">
+                  指标由引擎内置；在「盘中监控」各周期格子内按需勾选或移除。
+                </p>
+              </div>
+
+              {periodCfg.error && (
+                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-200">
+                  {periodCfg.error}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => periodCfg.reload()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F1420] border border-slate-800 text-slate-300 text-xs hover:border-slate-700"
+                  >
+                    <ReloadIcon className="w-3.5 h-3.5" />
+                    重载配置
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!cfgDraft || periodCfg.saving || !configDirty}
+                    onClick={async () => {
+                      if (!cfgDraft) return;
+                      const ok = await periodCfg.save(cfgDraft);
+                      notify(ok ? '周期配置已保存' : '保存失败', ok ? 'ok' : 'err');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs disabled:opacity-40"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {periodCfg.saving ? '保存中…' : '保存配置'}
+                  </button>
+                </div>
+                {configDirty && (
+                  <span className="text-[11px] font-mono text-amber-300">有未保存的更改</span>
+                )}
+              </div>
+
+              {cfgDraft?.groups.map((g, gi) => (
+                <div
+                  key={g.id}
+                  className="p-3.5 rounded-xl bg-[#0F1420] border border-slate-800/90 space-y-2.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCfgDraft({
+                        ...cfgDraft,
+                        groups: cfgDraft.groups.map((x, i) =>
+                          i === gi ? { ...x, enabled: !x.enabled } : x
+                        ),
+                      })
+                    }
+                    className="inline-flex items-center gap-2 text-xs font-mono font-semibold text-white"
+                  >
+                    <span
+                      className={`w-4 h-4 rounded border flex items-center justify-center text-[10px] ${
+                        g.enabled
+                          ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                          : 'border-slate-700 text-slate-600'
+                      }`}
+                    >
+                      {g.enabled ? '✓' : ''}
+                    </span>
+                    {g.id} 组
+                  </button>
+                  <div className="flex flex-wrap gap-1.5">
+                    {g.members.map((m, mi) => (
+                      <button
+                        key={m.period}
+                        type="button"
+                        onClick={() =>
+                          setCfgDraft({
+                            ...cfgDraft,
+                            groups: cfgDraft.groups.map((x, i) =>
+                              i === gi
+                                ? {
+                                    ...x,
+                                    members: x.members.map((y, j) =>
+                                      j === mi ? { ...y, enabled: !y.enabled } : y
+                                    ),
+                                  }
+                                : x
+                            ),
+                          })
+                        }
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-mono border transition ${
+                          m.enabled
+                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                            : 'bg-[#090C12] border-slate-800 text-slate-500'
+                        }`}
+                      >
+                        {periodLabel(m.period)} · {m.enabled ? '开' : '关'}
+                      </button>
+                    ))}
                   </div>
                 </div>
               ))}
-              <button onClick={() => {
-                const id = `ind_${Date.now().toString(36)}`;
-                editIndicators({ indicators: [...(indicatorsDraft?.indicators ?? []), { id, label: '新指标', all: [{ indicator: 'cd_buy' }] }] });
-              }} className="px-2 py-1 rounded text-[10px] font-mono border border-emerald-500/40 text-emerald-300">+ 新建指标</button>
             </div>
-            {periodCfg.error && <div className="p-2 rounded bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-300">{periodCfg.error}</div>}
-            <div className="flex gap-2">
-              <button onClick={() => periodCfg.reload()} className="px-3 py-1.5 rounded bg-[#1A2233] text-gray-300 text-xs"><ReloadIcon className="w-3 h-3 inline mr-1" />重载</button>
-              <button onClick={async () => { if (!cfgDraft) return; const ok = await periodCfg.save(cfgDraft); setToast(ok ? '配置已保存' : '保存失败'); }} disabled={!cfgDraft || periodCfg.saving} className="px-3 py-1.5 rounded bg-emerald-600 text-white text-xs disabled:opacity-50"><Save className="w-3 h-3 inline mr-1" />保存</button>
-            </div>
-            {cfgDraft?.groups.map((g, gi) => (
-              <div key={g.id} className="p-3 rounded-lg bg-[#111622] border border-[#1F2937] space-y-2">
-                <button onClick={() => setCfgDraft({ ...cfgDraft, groups: cfgDraft.groups.map((x, i) => i === gi ? { ...x, enabled: !x.enabled } : x) })} className="text-xs font-mono font-bold text-white">
-                  {g.enabled ? '✓' : '□'} {g.id} 组
-                </button>
-                <div className="flex flex-wrap gap-1.5">
-                  {g.members.map((m, mi) => (
-                    <button key={m.period} onClick={() => setCfgDraft({ ...cfgDraft, groups: cfgDraft.groups.map((x, i) => i === gi ? { ...x, members: x.members.map((y, j) => j === mi ? { ...y, enabled: !y.enabled } : y) } : x) })} className={`px-2 py-1 rounded text-[11px] font-mono border ${m.enabled ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'border-[#1F2937] text-gray-500'}`}>{periodLabel(m.period)} {m.enabled ? '开' : '关'}</button>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
+          )}
         </main>
       </div>
 
+      {/* 标详情抽屉 */}
       {selected && (
-        <div className="fixed inset-0 z-40 flex justify-end bg-black/50" onClick={() => setSelected(null)}>
-          <div className="w-full max-w-md bg-[#111622] border-l border-[#1F2937] h-full flex flex-col" onClick={(e) => e.stopPropagation()}>
-            <div className="px-3 py-2 border-b border-[#1F2937] flex items-center justify-between">
-              <div><div className="font-mono font-bold text-lg text-white">{selected.symbol}</div><div className="text-[10px] font-mono text-gray-500">{selected.secType} · conId: {selected.conId ?? '未解析'}</div></div>
-              <button onClick={() => setSelected(null)} className="p-1.5 text-gray-400 hover:text-white"><X className="w-4 h-4" /></button>
-            </div>
-            <div className="p-4 space-y-3 overflow-y-auto">
-              {selected.errorMsg && <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-300 flex gap-2"><AlertOctagon className="w-4 h-4 shrink-0" /><span>{selected.errorMsg}</span></div>}
-              <div className="p-3 rounded-lg bg-[#0B0E14] border border-[#1F2937] space-y-2 font-mono text-[11px]">
-                <div className="flex justify-between"><span className="text-gray-500">状态</span><StatusBadge s={selected.alertStatus} /></div>
-                <div className="flex justify-between"><span className="text-gray-500">闹钟</span><span className={alerts[selected.symbol]?.alarm ? 'text-amber-300' : 'text-gray-600'}>{alerts[selected.symbol]?.alarm ? '已开启' : '未开启'}</span></div>
-                <div className="flex justify-between"><span className="text-gray-500">周期</span><span className="text-emerald-300">{Object.entries(alerts[selected.symbol]?.periods ?? {}).flatMap(([g, ps]) => ps.map((p) => `${g}:${periodLabel(p)}`)).join(', ') || '未配置'}</span></div>
-                <div className="flex justify-between"><span className="text-gray-500">指标</span><span className="text-blue-300">{(alerts[selected.symbol]?.indicator_ids ?? []).map((id) => snap.indicators?.indicators.find((i) => i.id === id)?.label ?? id).join(', ') || '未配置'}</span></div>
+        <div
+          className="fixed inset-0 z-40 flex justify-end bg-black/60 backdrop-blur-[1px]"
+          onClick={() => setSelected(null)}
+        >
+          <div
+            className="w-full max-w-md bg-[#0F1420] border-l border-slate-800 h-full flex flex-col shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+              <div>
+                <div className="font-mono font-bold text-lg text-white">{selected.symbol}</div>
+                <div className="text-[10px] font-mono text-slate-400">
+                  {selected.secType} · conId: {selected.conId ?? '未解析'}
+                </div>
               </div>
-              <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed">
-                <div className="font-mono font-bold mb-1 flex items-center gap-1.5"><AlertTriangle className="w-3.5 h-3.5" />精度提醒</div>
-                盘中用 IBKR 非合并 Trades bar（整点切分），富途合并 kline 半点切分、数据源不同。两边 CD buy 落点会有差异，收盘后需用本地合并数据复核。
+              <button
+                type="button"
+                onClick={() => setSelected(null)}
+                className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 overflow-y-auto">
+              {selected.errorMsg && (
+                <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-200 flex gap-2">
+                  <AlertOctagon className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                  <span className="break-all">{selected.errorMsg}</span>
+                </div>
+              )}
+
+              <div className="p-3.5 rounded-lg bg-[#090C12] border border-slate-800 space-y-2.5 font-mono text-[11px]">
+                <div className="flex justify-between items-center">
+                  <span className="text-slate-500">状态</span>
+                  <StatusBadge s={selected.alertStatus} />
+                </div>
+                <div className="flex justify-between items-center">
+                  <span className="text-slate-500">Discord 闹钟</span>
+                  <span className={alerts[selected.symbol]?.alarm ? 'text-amber-300' : 'text-slate-500'}>
+                    {alerts[selected.symbol]?.alarm ? '已开启' : '未开启'}
+                  </span>
+                </div>
+                <div className="flex justify-between items-start gap-3">
+                  <span className="text-slate-500 shrink-0">周期·指标</span>
+                  <span className="text-emerald-300 text-right break-all">
+                    {Object.entries(alerts[selected.symbol]?.periods ?? {})
+                      .flatMap(([g, ps]) =>
+                        Object.entries(ps).map(
+                          ([p, ids]) =>
+                            `${g}:${periodLabel(p)}[${ids
+                              .map(
+                                (id) =>
+                                  snap.indicators?.indicators.find((i) => i.id === id)?.label ?? id
+                              )
+                              .join(',')}]`
+                        )
+                      )
+                      .join(' ') || '未配置'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-100 leading-relaxed">
+                <div className="font-mono font-semibold mb-1 flex items-center gap-1.5 text-amber-300">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  精度提醒
+                </div>
+                盘中用 IBKR 非合并 Trades bar（整点切分），富途合并 kline 半点切分、数据源不同。两边 CD buy
+                落点会有差异，收盘后需用本地合并数据复核。
               </div>
             </div>
           </div>
@@ -554,58 +935,33 @@ export default function App() {
   );
 }
 
-/// 读取进度卡片：一张矩阵，行=票、列=周期（按 periods.json 组分段标注），格=真实根数/状态。
-function ProgressCard({ snap, cfg }: { snap: Snapshot; cfg: PeriodConfig | null }) {
-  const [open, setOpen] = useState(true);
-  if (!cfg) return null;
-  const cols = cfg.groups.flatMap((g) => g.members.map((m) => ({ group: g.id, period: m.period })));
+function StatCard({
+  label,
+  value,
+  tone = 'default',
+}: {
+  label: string;
+  value: number;
+  tone?: 'default' | 'emerald' | 'amber' | 'rose';
+}) {
+  const toneCls = {
+    default: 'text-white',
+    emerald: 'text-emerald-300',
+    amber: 'text-amber-300',
+    rose: 'text-rose-400',
+  }[tone];
   return (
-    <section className="bg-[#111622] border border-[#1F2937] rounded-xl overflow-hidden">
-      <div className="px-4 py-3 border-b border-[#1F2937] flex items-center justify-between flex-wrap gap-2">
-        <div className="flex items-center gap-3 flex-wrap">
-          <h2 className="text-sm font-semibold text-white">扫描进度</h2>
-        </div>
-        <button onClick={() => setOpen(!open)} className="px-2 py-1 rounded text-[10px] font-mono border border-[#1F2937] text-gray-400 hover:text-gray-200">{open ? '收起' : '展开'}</button>
-      </div>
-      {open && (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-[11px] font-mono">
-            <thead>
-              <tr className="bg-[#0B0E14] text-gray-400 border-b border-[#1F2937]">
-                <th className="py-1.5 px-3">票</th>
-                {cfg.groups.map((g) => <th key={g.id} colSpan={g.members.length} className="py-1 px-2 text-center border-l border-[#1F2937] text-blue-300">{g.id} 组</th>)}
-                <th className="py-1.5 px-3 text-right border-l border-[#1F2937]">更新于</th>
-              </tr>
-              <tr className="bg-[#0B0E14] text-gray-500 border-b border-[#1F2937]">
-                <th className="py-1 px-3" />
-                {cols.map((c) => <th key={`${c.group}-${c.period}`} className="py-1 px-2 text-center border-l border-[#1F2937]/60">{periodLabel(c.period)}</th>)}
-                <th className="py-1 px-3" />
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#1F2937]/70">
-              {snap.tickers.map((t) => (
-                <tr key={t.symbol} className="hover:bg-[#172033]">
-                  <td className="py-1.5 px-3 font-bold text-white">{t.symbol}</td>
-                  {cols.map((c) => {
-                    const v = t.barCounts?.[c.period] ?? '—';
-                    const bad = /缺口|无权限|无数据|失败/.test(v);
-                    return <td key={`${c.group}-${c.period}`} className={`py-1.5 px-2 text-center border-l border-[#1F2937]/60 ${bad ? 'text-rose-400' : v === '—' ? 'text-gray-600' : 'text-emerald-300'}`}>{v}</td>;
-                  })}
-                  <td className="py-1.5 px-3 text-right text-gray-500 border-l border-[#1F2937]">{t.updatedAt ? t.updatedAt.slice(11, 19) : '—'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </section>
+    <div className="px-3.5 py-2.5 rounded-xl bg-[#0F1420] border border-slate-800/90 flex items-center justify-between">
+      <span className="text-[11px] font-mono text-slate-400">{label}</span>
+      <span className={`text-base font-mono font-semibold tabular-nums ${toneCls}`}>{value}</span>
+    </div>
   );
 }
 
 function StatusBadge({ s }: { s: string }) {
-  if (s === 'normal') return <span className="text-emerald-400 font-mono text-[11px]">正常</span>;
-  if (s === 'pending') return <span className="text-gray-400 font-mono text-[11px]">待首次扫描</span>;
-  if (s === 'skipped') return <span className="text-amber-400 font-mono text-[11px]">已跳过</span>;
-  if (s === 'push_failed') return <span className="text-rose-400 font-mono text-[11px]">推送失败</span>;
-  return <span className="text-gray-500 font-mono text-[11px]">{s}</span>;
+  if (s === 'normal') return <span className="text-emerald-300 font-mono text-[11px]">正常</span>;
+  if (s === 'pending') return <span className="text-slate-400 font-mono text-[11px]">待首扫</span>;
+  if (s === 'skipped') return <span className="text-amber-300 font-mono text-[11px]">已跳过</span>;
+  if (s === 'push_failed') return <span className="text-rose-300 font-mono text-[11px]">推送失败</span>;
+  return <span className="text-slate-400 font-mono text-[11px]">{s}</span>;
 }
