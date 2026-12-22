@@ -603,6 +603,14 @@ fn set_bar_status(
     }
 }
 
+/// 清掉某票某周期的读取进度（该周期没勾选提醒时调用，不显示过期根数）。
+fn clear_bar_status(shared: &Arc<std::sync::RwLock<api::Snapshot>>, ticker: &str, period: &str) {
+    let mut s = shared.write().unwrap();
+    if let Some(row) = s.tickers.iter_mut().find(|r| r.symbol == ticker) {
+        row.bar_counts.remove(period);
+    }
+}
+
 /// live 单周期拉数：adapter 拉数 → 时段过滤（含夜盘报缺）→ 末根丢弃。
 async fn fetch_live_bars(
     ticker: &str,
@@ -702,9 +710,8 @@ async fn fetch_live_bars(
     Ok(ready)
 }
 
-/// live 组扫描：整组共享一次 trend_ref 拉取 + 一次 pivot 计算；组内每个启用的成员
-/// 各自拉本周期 bar、算 CD、用该组趋势过滤、判定信号。两级开关已由 group_active
-/// 与成员 enabled 保证——这里只处理"活跃成员"。
+/// live 组扫描：按规则里 TrendUp{period} 指定的周期拉趋势 + 算 pivot（每个周期只拉一次）；
+/// 组内每个勾选的成员拉本周期 bar、算 CD、按规则判定。拉哪些周期全由配置推导，代码无硬编码。
 async fn scan_group_live(
     ticker: &str,
     group: &signal::Group,
@@ -716,35 +723,58 @@ async fn scan_group_live(
     mark: bool,
     shared: &Arc<std::sync::RwLock<api::Snapshot>>,
 ) -> Result<usize> {
-    // 1) 整组只拉一次趋势参照 + 算一次 pivot（消除原先每周期各拉一次的重复）。
-    let trend_bars = fetch_live_bars(ticker, &group.trend_ref, client, cfg, shared).await?;
-    let tc: Vec<f64> = trend_bars.iter().map(|b| b.close).collect();
-    let th: Vec<f64> = trend_bars.iter().map(|b| b.high).collect();
-    let tl: Vec<f64> = trend_bars.iter().map(|b| b.low).collect();
-    let pivots = pivot::swing_pivots(&th, &tl, &tc, 14, 5).unwrap_or_default();
-    let trend_dates: Vec<NaiveDate> = trend_bars
-        .iter()
-        .map(|b| bars::et_date(b.ts_utc, New_York))
+    let enabled = cfg.alerts.get(ticker)
+        .and_then(|g| g.get(group.id.as_str()))
+        .cloned()
+        .unwrap_or_default();
+    // 只对本票在这组勾选了提醒的成员拉数：没选的周期连历史都不请求（省请求 + 不产生无用数据）。
+    let active: Vec<&signal::Member> = group.members.iter()
+        .filter(|m| m.enabled && enabled.iter().any(|p| p == &m.period))
         .collect();
-    info!(ticker, group = group.id.as_str(), trend_ref = group.trend_ref.as_str(), trend_n = trend_bars.len(), "trend loaded once for group");
+    if active.is_empty() {
+        // 本票在这组一个周期都没勾 → 整组跳过，不拉任何数据。
+        for m in &group.members {
+            clear_bar_status(shared, ticker, &m.period);
+        }
+        return Ok(0);
+    }
+
+    // 1) 趋势周期从规则里收集（TrendUp{period} 是唯一来源），每个周期只拉一次 + 算一次 pivot。
+    let mut trend_periods: Vec<String> = Vec::new();
+    for rule in &cfg.rules.rules {
+        for c in &rule.all {
+            if let signal::Condition::TrendUp { period } = c {
+                if !trend_periods.contains(period) { trend_periods.push(period.clone()); }
+            }
+        }
+    }
+    // 结构：period → (pivots, trend_dates)；缺失（拉不到/预热不足）用空 → 趋势 Unknown，不猜。
+    let mut trend_cache: std::collections::BTreeMap<String, (Vec<pivot::Pivot>, Vec<NaiveDate>)> =
+        std::collections::BTreeMap::new();
+    for tp in &trend_periods {
+        let bars = fetch_live_bars(ticker, tp, client, cfg, shared).await?;
+        let tc: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        let th: Vec<f64> = bars.iter().map(|b| b.high).collect();
+        let tl: Vec<f64> = bars.iter().map(|b| b.low).collect();
+        let pivots = pivot::swing_pivots(&th, &tl, &tc, 14, 5).unwrap_or_default();
+        let dates: Vec<NaiveDate> = bars.iter().map(|b| bars::et_date(b.ts_utc, New_York)).collect();
+        info!(ticker, group = group.id.as_str(), trend_period = tp.as_str(), trend_n = bars.len(), "trend loaded");
+        trend_cache.insert(tp.clone(), (pivots, dates));
+    }
 
     // 两天窗口：只推当交易日和前一天的信号（PRD §3.3「只补当天」+ 用户定宽限 1 天防漏）。
-    // 更早的信号过期，不推——从源头挡掉历史轰炸，而不是靠缩短预热窗口打补丁。
     let today_et = Utc::now().with_timezone(&New_York).date_naive();
     let cutoff_et = today_et - chrono::Duration::days(1);
-    let enabled = cfg.alerts.get(ticker).cloned().unwrap_or_default();
+
+    // 清掉本组没勾选的周期的旧进度（避免界面显示过期根数）。
+    for m in &group.members {
+        if !enabled.iter().any(|p| p == &m.period) { clear_bar_status(shared, ticker, &m.period); }
+    }
 
     let mut total = 0;
-    for member in group.members.iter().filter(|m| m.enabled) {
+    for member in active {
         let period = member.period.as_str();
-        // 该票没开这个周期的提醒 → 拉数照常（读取进度要有值），但不推、不写 state。
-        let alert_on = enabled.iter().any(|p| p == period);
-        // 成员周期若就是 trend_ref，复用已拉的 bars，不重复请求。
-        let bars = if period == group.trend_ref {
-            trend_bars.clone()
-        } else {
-            fetch_live_bars(ticker, period, client, cfg, shared).await?
-        };
+        let bars = fetch_live_bars(ticker, period, client, cfg, shared).await?;
         if bars.len() < 30 {
             warn!(ticker, period, n = bars.len(), "warmup insufficient, skip");
             continue;
@@ -755,13 +785,14 @@ async fn scan_group_live(
         let highs: Vec<f64> = bars.iter().map(|b| b.high).collect();
         let lows: Vec<f64> = bars.iter().map(|b| b.low).collect();
         let cd = cd::cd_signals(&closes, &highs, &lows).ok_or_else(|| anyhow!("cd length mismatch"))?;
-        // 预计算规则用到的 EMA50 靠近指标（按 atr_mult 去重，同一倍数只算一次）。
-        let mut ema50_cache: std::collections::BTreeMap<String, Vec<bool>> = std::collections::BTreeMap::new();
+        // 预计算规则用到的 EMA 靠近指标（按完整参数去重，同一组参数只算一次）。
+        let mut ema_cache: std::collections::BTreeMap<String, Vec<bool>> = std::collections::BTreeMap::new();
         for rule in &cfg.rules.rules {
             for c in &rule.all {
-                if let signal::Condition::Ema50Near { atr_mult } = c {
-                    ema50_cache.entry(atr_mult.to_string()).or_insert_with(|| {
-                        indicators::ema50_near(&closes, &highs, &lows, *atr_mult)
+                if let signal::Condition::Ema50Near { ema_n, atr_n, atr_mult } = c {
+                    let key = format!("{ema_n}|{atr_n}|{atr_mult}");
+                    ema_cache.entry(key).or_insert_with(|| {
+                        indicators::ema_near(&closes, &highs, &lows, *ema_n, *atr_n, *atr_mult)
                     });
                 }
             }
@@ -771,15 +802,22 @@ async fn scan_group_live(
             let date = bars::et_date(bar.ts_utc, New_York);
             // 过期信号（早于前一天）不推；该票没开这个周期也不推。
             if date < cutoff_et { continue; }
-            if !alert_on { continue; }
-            let trend = signal::trend_for_signal_date(&pivots, &trend_dates, date);
             // 遍历所有规则，命中第一条就出信号（同一 bar 只推一次，去重键按 bar_ts）。
+            // 每条规则按自己 TrendUp{period} 取对应趋势序列，跨周期对齐用信号的 ET 日期。
             let hit_rule = cfg.rules.rules.iter().find(|r| {
-                let ema50 = r.all.iter().find_map(|c| match c {
-                    signal::Condition::Ema50Near { atr_mult } => ema50_cache.get(&atr_mult.to_string()),
+                let ema = r.all.iter().find_map(|c| match c {
+                    signal::Condition::Ema50Near { ema_n, atr_n, atr_mult } =>
+                        ema_cache.get(&format!("{ema_n}|{atr_n}|{atr_mult}")),
                     _ => None,
                 }).map(|v| v.as_slice()).unwrap_or(&[]);
-                signal::rule_hit(r, i, &cd, trend, ema50)
+                let trend_period = r.all.iter().find_map(|c| match c {
+                    signal::Condition::TrendUp { period } => Some(period.as_str()),
+                    _ => None,
+                }).unwrap_or("");
+                let trend = trend_cache.get(trend_period)
+                    .map(|(pivots, dates)| signal::trend_for_signal_date(pivots, dates, date))
+                    .unwrap_or(pivot::Trend::Unknown);
+                signal::rule_hit(r, i, &cd, trend, ema)
             });
             let Some(rule) = hit_rule else { continue };
             let mut sig = signal::Signal {

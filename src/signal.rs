@@ -22,13 +22,12 @@ pub struct Member {
     pub enabled: bool,
 }
 
-/// 一组：共享一个趋势参照周期，组内成员各自独立开关。
+/// 一组：按 id 组织若干信号周期。趋势周期不在这里——由 signals.json 的
+/// TrendUp{period} 唯一指定，避免两处配置同一概念（架构闭环）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Group {
     pub id: String,
-    /// 该组的趋势参照周期（可配置任意周期，含未来的 30m 作趋势）。
-    pub trend_ref: String,
-    /// 整组开关。false → 组内全部成员都不出信号、不拉趋势。
+    /// 整组开关。false → 组内全部成员都不拉、不推。
     pub enabled: bool,
     pub members: Vec<Member>,
 }
@@ -66,16 +65,13 @@ impl PeriodConfig {
         Ok(())
     }
 
-    /// 校验：组 id 唯一、trend_ref 非空、成员周期不重复；违规报错不静默。
+    /// 校验：组 id 唯一、成员周期不重复；违规报错不静默。
     /// POST 配置接口用同一个校验，保证前端写的和本地改的守同一套规则（不产生第二套口径）。
     pub fn validate(&self) -> Result<()> {
         let mut ids = std::collections::HashSet::new();
         for g in &self.groups {
             if !ids.insert(g.id.as_str()) {
                 return Err(anyhow!("duplicate group id: {}", g.id));
-            }
-            if g.trend_ref.trim().is_empty() {
-                return Err(anyhow!("group {} has empty trend_ref", g.id));
             }
             let mut periods = std::collections::HashSet::new();
             for m in &g.members {
@@ -92,27 +88,22 @@ impl PeriodConfig {
         group.enabled && group.members.iter().any(|m| m.enabled)
     }
 
-    /// 活跃组需要拉数的所有周期（去重）：成员的 period + 组的 trend_ref。
-    /// 关掉的成员不拉、整组关的不拉；但组活跃时 trend_ref 必拉（即使它自己不出信号）。
+    /// 活跃组需要拉数的所有周期（去重）：只有成员周期。
+    /// 趋势周期由 signals.json 的 TrendUp{period} 单独指定，不在这里。
     pub fn required_periods(&self) -> Vec<String> {
         let mut out = Vec::new();
         for g in &self.groups {
-            if !self.group_active(g) {
-                continue;
-            }
+            if !self.group_active(g) { continue; }
             for m in &g.members {
                 if m.enabled && !out.contains(&m.period) {
                     out.push(m.period.clone());
                 }
             }
-            if !out.contains(&g.trend_ref) {
-                out.push(g.trend_ref.clone());
-            }
         }
         out
     }
 
-    /// 查找某成员周期所属组（用于取 trend_ref）；找不到返回 None（该周期未配置）。
+    /// 查找某成员周期所属组；找不到返回 None（该周期未配置）。
     pub fn group_for_member(&self, period: &str) -> Option<&Group> {
         self.groups.iter().find(|g| {
             g.enabled && g.members.iter().any(|m| m.period == period && m.enabled)
@@ -145,12 +136,12 @@ pub fn trend_for_signal_date(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "indicator", rename_all = "snake_case")]
 pub enum Condition {
-    /// CD buy 当根命中（本周期）。
+    /// CD buy 当根命中（本周期，evaluator 在当前成员 bar 上算）。
     CdBuy,
-    /// 高一级趋势在（组 trend_ref，跨周期对齐由调用方保证）。
-    TrendUp,
-    /// 价格靠近 EMA50：|close − EMA50| ≤ atr_mult × ATR(14)。
-    Ema50Near { atr_mult: f64 },
+    /// 指定周期的趋势在（如 "daily"/"weekly"）。周期写在配置里，是拉数的唯一来源。
+    TrendUp { period: String },
+    /// 价格靠近 EMA：|close − EMA(n)| ≤ atr_mult × ATR(atr_n)。参数全在配置里。
+    Ema50Near { ema_n: usize, atr_n: usize, atr_mult: f64 },
 }
 
 /// 一条规则：所有条件同时命中才算信号。
@@ -197,10 +188,18 @@ impl RuleConfig {
             if !ids.insert(r.id.as_str()) { return Err(anyhow!("duplicate rule id: {}", r.id)); }
             if r.all.is_empty() { return Err(anyhow!("rule {} has no conditions", r.id)); }
             for c in &r.all {
-                if let Condition::Ema50Near { atr_mult } = c {
-                    if !atr_mult.is_finite() || *atr_mult <= 0.0 {
-                        return Err(anyhow!("rule {}: atr_mult must be positive finite", r.id));
+                match c {
+                    Condition::TrendUp { period } => {
+                        if crate::ibkr::period_minutes(period).is_none() {
+                            return Err(anyhow!("rule {}: unknown trend period '{period}'", r.id));
+                        }
                     }
+                    Condition::Ema50Near { ema_n, atr_n, atr_mult } => {
+                        if *ema_n < 2 || *atr_n < 2 || !atr_mult.is_finite() || *atr_mult <= 0.0 {
+                            return Err(anyhow!("rule {}: ema_n/atr_n ≥2, atr_mult positive finite", r.id));
+                        }
+                    }
+                    Condition::CdBuy => {}
                 }
             }
         }
@@ -209,12 +208,13 @@ impl RuleConfig {
 }
 
 /// 评估一条规则在某一根 bar 上是否命中。所有指标结果由调用方预计算好传进来（纯函数）。
-/// `ema50_near[i]` 为该周期 EMA50 靠近指标的命中序列；TrendUp 用 `trend`（已跨周期对齐）。
-pub fn rule_hit(rule: &Rule, i: usize, cd: &[CdFrame], trend: Trend, ema50_near: &[bool]) -> bool {
+/// `trend` 是规则里 TrendUp{period} 指定周期的趋势（调用方已按该周期对齐并算好）。
+/// `ema_near[i]` 是预计算好的 EMA 靠近命中序列。
+pub fn rule_hit(rule: &Rule, i: usize, cd: &[CdFrame], trend: Trend, ema_near: &[bool]) -> bool {
     rule.all.iter().all(|c| match c {
         Condition::CdBuy => cd.get(i).map(|f| f.buy).unwrap_or(false),
-        Condition::TrendUp => trend == Trend::Up,
-        Condition::Ema50Near { .. } => ema50_near.get(i).copied().unwrap_or(false),
+        Condition::TrendUp { .. } => trend == Trend::Up,
+        Condition::Ema50Near { .. } => ema_near.get(i).copied().unwrap_or(false),
     })
 }
 
@@ -243,14 +243,14 @@ mod tests {
         PeriodConfig {
             groups: vec![
                 Group {
-                    id: "daily".into(), trend_ref: "daily".into(), enabled: true,
+                    id: "daily".into(), enabled: true,
                     members: vec![
                         Member { period: "30m".into(), enabled: true },
                         Member { period: "1h".into(), enabled: false },
                     ],
                 },
                 Group {
-                    id: "weekly".into(), trend_ref: "weekly".into(), enabled: false,
+                    id: "weekly".into(), enabled: false,
                     members: vec![Member { period: "4h".into(), enabled: true }],
                 },
             ],
@@ -264,16 +264,16 @@ mod tests {
         assert!(c.group_for_member("4h").is_none());
         // 成员关 → 1h 不活跃
         assert!(c.group_for_member("1h").is_none());
-        // 组开 + 成员开 → 30m 活跃，趋势参照 daily
-        assert_eq!(c.group_for_member("30m").unwrap().trend_ref, "daily");
+        // 组开 + 成员开 → 30m 活跃
+        assert_eq!(c.group_for_member("30m").unwrap().id, "daily");
     }
 
     #[test]
     fn required_periods_dedup_and_exclude_disabled() {
         let c = cfg();
         let req = c.required_periods();
-        // 30m 开 + daily 趋势（含）；1h 关（不含）；weekly 组整组关（4h/weekly 都不含）
-        assert_eq!(req, vec!["30m", "daily"]);
+        // 30m 开（含）；1h 关（不含）；weekly 组整组关（4h 不含）
+        assert_eq!(req, vec!["30m"]);
     }
 
     #[test]

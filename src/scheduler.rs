@@ -107,15 +107,19 @@ impl Scheduler {
             warn!("reload periods config failed: {e} (using startup snapshot)");
             self.pcfg.clone()
         });
+        // 触发条件 = 组开 + 成员开 + 至少一个票在这个组勾了这个周期（与 scan_group_live 一致）。
+        let alerts = self.shared.read().unwrap().alerts.clone();
         let mut groups: Vec<String> = Vec::new();
         for g in &pcfg.groups {
             if !self.pcfg.group_active(g) {
                 continue;
             }
             for m in &g.members {
-                if !m.enabled {
-                    continue;
-                }
+                if !m.enabled { continue; }
+                let any_ticker = alerts.values().any(|gs| {
+                    gs.get(g.id.as_str()).map(|ps| ps.contains(&m.period)).unwrap_or(false)
+                });
+                if !any_ticker { continue; } // 没有任何票勾这个组+周期 → 不触发
                 let mins = crate::ibkr::period_minutes(&m.period).unwrap_or(60);
                 let bucket = period_bucket(&now_et, mins);
                 let key = format!("{}|{}", g.id, m.period);

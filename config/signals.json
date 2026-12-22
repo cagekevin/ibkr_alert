@@ -4,7 +4,7 @@
       "id": "cd_daily_trend",
       "label": "日线趋势 + CD 买入",
       "all": [
-        { "indicator": "trend_up" },
+        { "indicator": "trend_up", "period": "daily" },
         { "indicator": "cd_buy" }
       ]
     }

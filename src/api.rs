@@ -37,16 +37,17 @@ pub fn bj_now_string() -> String {
 
 // ---------- 每票提醒配置（config/alerts.json） ----------
 
-/// 每票启用的提醒周期：{票: [周期]}。默认全关——文件不存在 / 票不在表里 = 不推。
-pub type Alerts = BTreeMap<String, Vec<String>>;
+/// 每票提醒配置：{票: {组id: [周期]}}。默认全关——文件不存在 / 票不在表里 = 不推。
+/// 按组存，与 periods.json 对齐：跨组周期重名也不歧义。
+pub type Alerts = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
 /// 读 alerts.json。文件不存在 = 空（默认全关）；损坏也返回空 + 由调用方记日志重建。
 pub fn read_alerts(path: &std::path::Path) -> Alerts {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(_) => return Alerts::new(),
+        Err(_) => return Alerts::new(), // 文件不存在 = 默认全关
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    serde_json::from_str(&text).unwrap_or_default() // 格式不符 = 空，不猜不造
 }
 
 /// 读 watchlist.txt：一行一个 ticker，# 注释/空行忽略。
@@ -247,7 +248,7 @@ async fn periods_get(State(state): State<AppState>) -> Result<Json<crate::signal
 }
 
 /// POST /api/periods：校验后写回 config/periods.json（原子写，owner 在 signal.rs）。
-/// 非法配置（重复组 id / 空 trend_ref / 重复成员）返回 400，不落盘。
+/// 非法配置（重复组 id / 重复成员）返回 400，不落盘。
 async fn periods_post(
     State(state): State<AppState>,
     axum::Json(cfg): axum::Json<crate::signal::PeriodConfig>,

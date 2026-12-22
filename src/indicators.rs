@@ -13,17 +13,20 @@ pub fn ema(values: &[f64], n: usize) -> Vec<f64> {
     out
 }
 
-/// 价格靠近 EMA50：|close − EMA50| ≤ atr_mult × ATR(n=14) 的当根为 true。
-/// ATR 用 `bars::atr` 同口径（Wilder RMA）；预热不足返回全 false（算不出 ≠ 没有，但此处
-/// 是 bool 命中序列，预热不足自然不出命中，不填 0 也不猜）。
-pub fn ema50_near(closes: &[f64], highs: &[f64], lows: &[f64], atr_mult: f64) -> Vec<bool> {
+/// 价格靠近 EMA：|close − EMA(ema_n)| ≤ atr_mult × ATR(atr_n) 的当根为 true。
+/// 参数全由调用方（signals.json）传入；ATR 用 `pivot::atr` 同口径（Wilder RMA）。
+/// 预热不足返回全 false——bool 命中序列里「没命中」是诚实结果，不填 0 不猜。
+pub fn ema_near(
+    closes: &[f64], highs: &[f64], lows: &[f64],
+    ema_n: usize, atr_n: usize, atr_mult: f64,
+) -> Vec<bool> {
     let n = closes.len();
-    if n != highs.len() || n != lows.len() || n < 50 { return vec![false; n]; }
-    let e50 = ema(closes, 50);
-    let atr = crate::pivot::atr(highs, lows, closes, 14).unwrap_or_default();
+    if n != highs.len() || n != lows.len() || n < ema_n { return vec![false; n]; }
+    let e = ema(closes, ema_n);
+    let atr = crate::pivot::atr(highs, lows, closes, atr_n).unwrap_or_default();
     (0..n)
-        .map(|i| match (e50.get(i), atr.get(i)) {
-            (Some(e), Some(Some(a))) => (closes[i] - e).abs() <= atr_mult * a,
+        .map(|i| match (e.get(i), atr.get(i)) {
+            (Some(v), Some(Some(a))) => (closes[i] - v).abs() <= atr_mult * a,
             _ => false,
         })
         .collect()
@@ -43,8 +46,8 @@ mod tests {
     }
 
     #[test]
-    fn ema50_near_short_input_all_false() {
+    fn ema_near_short_input_all_false() {
         let v = vec![1.0; 49];
-        assert!(ema50_near(&v, &v, &v, 1.0).iter().all(|x| !*x));
+        assert!(ema_near(&v, &v, &v, 50, 14, 1.0).iter().all(|x| !*x));
     }
 }

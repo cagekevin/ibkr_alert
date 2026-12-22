@@ -66,8 +66,8 @@ export interface LogEntry {
 /** 一条规则的条件：tag=indicator，参数按指标不同 */
 export type SignalCondition =
   | { indicator: 'cd_buy' }
-  | { indicator: 'trend_up' }
-  | { indicator: 'ema50_near'; atr_mult: number };
+  | { indicator: 'trend_up'; period: string }
+  | { indicator: 'ema50_near'; ema_n: number; atr_n: number; atr_mult: number };
 
 /** 信号规则：所有条件同时命中才算信号 */
 export interface SignalRule {
@@ -81,7 +81,6 @@ export interface SignalRules { rules: SignalRule[]; }
 export interface PeriodConfig {
   groups: {
     id: string;
-    trend_ref: string;
     enabled: boolean;
     members: { period: string; enabled: boolean }[];
   }[];

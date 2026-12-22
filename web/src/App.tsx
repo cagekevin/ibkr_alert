@@ -96,15 +96,7 @@ export default function App() {
   const snap: Snapshot = data;
   const cm = connMeta[snap.connState] ?? connMeta.failed;
   const cfg = periodCfg.config;
-  const periodToTrend = new Map<string, string>();
-  for (const g of cfg?.groups ?? []) {
-    for (const m of g.members) periodToTrend.set(m.period, g.trend_ref);
-  }
   const cols = cfg?.groups.flatMap((g) => g.members.map((m) => m.period)) ?? [];
-  const signalText = (period: string) => {
-    const t = periodToTrend.get(period);
-    return t === 'daily' ? '日线趋势确认 + CD 买入' : t === 'weekly' ? '周线趋势确认 + CD 买入' : 'CD 买入';
-  };
 
   // 告警按北京时间自然日分块：今天/昨天展开，更早折叠进历史。
   const byDay = new Map<string, DiscordMessage[]>();
@@ -162,7 +154,7 @@ export default function App() {
       <span className="text-gray-300">{m.signalTime.slice(11, 16)}</span>
       <span className="font-bold text-white">{m.ticker}</span>
       <span className="text-blue-300">{periodLabel(m.timeframe)}</span>
-      <span className="text-emerald-300">{m.ruleLabel || signalText(m.timeframe)}</span>
+      <span className="text-emerald-300">{m.ruleLabel}</span>
       {m.status === 'failed' && <span className="text-rose-400 text-[10px]">推送失败</span>}
     </div>
   );
@@ -270,7 +262,6 @@ export default function App() {
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-white">标的 · 点周期开启提醒</h2>
-                <p className="text-[10px] font-mono text-gray-500 mt-0.5">默认全关 · 点方格开启</p>
               </div>
               <div className="flex items-center gap-1.5">
                 <input value={newTicker} onChange={(e) => setNewTicker(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') addTicker(); }} placeholder="加股票 如 MSFT" className="w-28 px-2 py-1 rounded bg-[#0B0E14] border border-[#1F2937] text-[11px] font-mono text-white placeholder-gray-600 focus:border-emerald-500/50 outline-none" />
@@ -319,7 +310,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* 扫描进度（Debug） */}
+        {/* 扫描进度 */}
         <ProgressCard snap={snap} cfg={cfg} />
 
           </>
@@ -391,13 +382,25 @@ export default function App() {
                   </div>
                   <div className="pl-2 space-y-1">
                     {r.all.map((c, ci) => {
-                      const label = c.indicator === 'ema50_near' ? `EMA50靠近 (${c.atr_mult}×ATR)` : c.indicator === 'trend_up' ? '趋势在' : 'CD买入';
+                      const update = (next: SignalCondition) => setRulesDraft({
+                        ...rulesDraft!,
+                        rules: rulesDraft!.rules.map((x, i) => i === ri ? { ...x, all: x.all.map((y, j) => j === ci ? next : y) } : x),
+                      });
                       return (
                         <div key={ci} className="flex items-center gap-2 text-[10px] font-mono text-gray-300">
                           <span className="text-blue-400">AND</span>
-                          <span className="flex-1">{label}</span>
+                          <span className="flex-1">
+                            {c.indicator === 'cd_buy' ? 'CD买入' : c.indicator === 'trend_up' ? '趋势在' : 'EMA靠近'}
+                          </span>
+                          {c.indicator === 'trend_up' && (
+                            <input value={c.period} onChange={(e) => update({ indicator: 'trend_up', period: e.target.value })} placeholder="周期" className="w-14 px-1 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[10px] font-mono text-white" />
+                          )}
                           {c.indicator === 'ema50_near' && (
-                            <input type="number" step="0.1" min="0.1" value={c.atr_mult} onChange={(e) => setRulesDraft({ ...rulesDraft!, rules: rulesDraft!.rules.map((x, i) => i === ri ? { ...x, all: x.all.map((y, j) => j === ci ? { indicator: 'ema50_near', atr_mult: Number(e.target.value) } : y) } : x) })} className="w-14 px-1 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[10px] font-mono text-white" />
+                            <>
+                              <input type="number" min="2" value={c.ema_n} onChange={(e) => update({ ...c, ema_n: Number(e.target.value) })} title="EMA周期" className="w-12 px-1 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[10px] font-mono text-white" />
+                              <input type="number" min="2" value={c.atr_n} onChange={(e) => update({ ...c, atr_n: Number(e.target.value) })} title="ATR周期" className="w-12 px-1 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[10px] font-mono text-white" />
+                              <input type="number" step="0.1" min="0.1" value={c.atr_mult} onChange={(e) => update({ ...c, atr_mult: Number(e.target.value) })} title="ATR倍数" className="w-12 px-1 py-0.5 rounded bg-[#111622] border border-[#1F2937] text-[10px] font-mono text-white" />
+                            </>
                           )}
                           <button onClick={() => setRulesDraft({ ...rulesDraft!, rules: rulesDraft!.rules.map((x, i) => i === ri ? { ...x, all: x.all.filter((_, j) => j !== ci) } : x) })} className="text-gray-600 hover:text-rose-400">×</button>
                         </div>
@@ -410,7 +413,11 @@ export default function App() {
                         { key: 'ema50_near', label: '+ EMA50靠近' },
                       ] as const).map((opt) => (
                         <button key={opt.key} onClick={() => {
-                          const cond: SignalCondition = opt.key === 'ema50_near' ? { indicator: 'ema50_near', atr_mult: 1.0 } : { indicator: opt.key } as SignalCondition;
+                          const cond: SignalCondition = opt.key === 'ema50_near'
+                            ? { indicator: 'ema50_near', ema_n: 50, atr_n: 14, atr_mult: 1.0 }
+                            : opt.key === 'trend_up'
+                            ? { indicator: 'trend_up', period: 'daily' }
+                            : { indicator: 'cd_buy' };
                           setRulesDraft({ ...rulesDraft!, rules: rulesDraft!.rules.map((x, i) => i === ri ? { ...x, all: [...x.all, cond] } : x) });
                         }} className="px-1.5 py-0.5 rounded text-[10px] font-mono border border-[#1F2937] text-gray-400 hover:text-emerald-300">{opt.label}</button>
                       ))}
@@ -431,7 +438,7 @@ export default function App() {
             {cfgDraft?.groups.map((g, gi) => (
               <div key={g.id} className="p-3 rounded-lg bg-[#111622] border border-[#1F2937] space-y-2">
                 <button onClick={() => setCfgDraft({ ...cfgDraft, groups: cfgDraft.groups.map((x, i) => i === gi ? { ...x, enabled: !x.enabled } : x) })} className="text-xs font-mono font-bold text-white">
-                  {g.enabled ? '✓' : '□'} {g.id} 组 <span className="text-gray-500 font-normal">trend_ref={g.trend_ref}</span>
+                  {g.enabled ? '✓' : '□'} {g.id} 组
                 </button>
                 <div className="flex flex-wrap gap-1.5">
                   {g.members.map((m, mi) => (
@@ -479,8 +486,7 @@ function ProgressCard({ snap, cfg }: { snap: Snapshot; cfg: PeriodConfig | null 
     <section className="bg-[#111622] border border-[#1F2937] rounded-xl overflow-hidden">
       <div className="px-4 py-3 border-b border-[#1F2937] flex items-center justify-between flex-wrap gap-2">
         <div className="flex items-center gap-3 flex-wrap">
-          <h2 className="text-sm font-semibold text-white">扫描进度 <span className="text-gray-500 font-normal text-[10px]">(Debug)</span></h2>
-          <span className="text-[10px] font-mono text-gray-500">更新 {snap.lastScanAt ? snap.lastScanAt.slice(11, 19) : '—'}</span>
+          <h2 className="text-sm font-semibold text-white">扫描进度</h2>
         </div>
         <button onClick={() => setOpen(!open)} className="px-2 py-1 rounded text-[10px] font-mono border border-[#1F2937] text-gray-400 hover:text-gray-200">{open ? '收起' : '展开'}</button>
       </div>
