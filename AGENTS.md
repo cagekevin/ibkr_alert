@@ -160,12 +160,12 @@ ibkr_alert/
   web/                   前端工程（Vite+React+Tailwind；node_modules/dist 不进 git）
   test_vectors/          Python 导出的验证样本（待定是否进 git）
   config/                .env（不进 git）、watchlist.txt（进 git）
-  state/                 state.json（不进 git，持续增长）
-  data/                  contracts.json（不进 git，可重建）
+  data/                  运行时文件统一目录：state.json、contracts.json、.ibkr-alert.lock（不进 git）
+  exe/                   Windows 打包二进制（不进 git，由 packaging/build.ps1 产出）
   target/                Rust 编译产物（不进 git）
 ```
 
-持续增长目录（`state/`、`data/`、`target/`）不入库；稳定资产（源码、`config/`、`docs/`）纳入版本管理。
+持续增长目录（`data/`、`target/`）与打包产物（`exe/`）不入库；稳定资产（源码、`config/`、`docs/`）纳入版本管理。
 
 ---
 

@@ -108,7 +108,7 @@ fn load_config() -> Result<AppConfig> {
         discord_token,
         discord_channel,
         retention_days: env_or("STATE_RETENTION_DAYS", "7").parse().unwrap_or(7),
-        state_path: PathBuf::from("state/state.json"),
+        state_path: PathBuf::from("data/state.json"),
         session_mode,
         overnight_disabled: read_overnight_disabled("config/overnight_disabled.txt"),
         fail_alert_n: env_or("DISCORD_FAIL_ALERT_N", "3").parse().unwrap_or(3),
@@ -874,7 +874,8 @@ async fn scan_group_live(
 
 /// 进程级单实例锁（文件锁）。撞上就报错退出，不排队。
 fn single_instance_guard() -> Result<fslock_guard::Guard> {
-    fslock_guard::Guard::acquire(".ibkr-alert.lock")
+    std::fs::create_dir_all("data")?;
+    fslock_guard::Guard::acquire("data/.ibkr-alert.lock")
         .map_err(|e| anyhow!("another instance is running (or lock error): {e}"))
 }
 

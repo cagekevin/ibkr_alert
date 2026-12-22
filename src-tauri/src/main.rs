@@ -76,29 +76,21 @@ fn set_session_mode(mode: String) -> Result<String, String> {
     Ok(parsed.as_str().to_string())
 }
 
-/// 从 exe 位置向上找含 config/periods.json 的目录（项目根）。
-/// 双击 .app 时 cwd 不是项目根，所有相对路径（config/.env、watchlist、state）都会失败。
-fn find_project_root() -> Option<PathBuf> {
-    let mut dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    loop {
-        if dir.join("config/periods.json").exists() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
+/// 打包二进制固定落在 <项目根>/exe/，其上一级即项目根。
+/// 唯一判据：程序所在目录；不向上探测、不读环境变量、不依赖 cwd。
+fn project_root() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().and_then(|dir| dir.parent()).map(|p| p.to_path_buf()))
+        .ok_or_else(|| "cannot locate project root from exe path".to_string())
 }
 
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            // 切到项目根：让引擎里所有相对路径（config/.env、watchlist、state、lock）生效。
-            if let Some(root) = find_project_root() {
-                std::env::set_current_dir(&root).map_err(|e| format!("set cwd to {}: {e}", root.display()))?;
-            } else {
-                eprintln!("WARNING: project root not found; relative config paths may fail");
-            }
+            // 切到项目根：让引擎里所有相对路径（config/*、data/*）生效。
+            let root = project_root()?;
+            std::env::set_current_dir(&root).map_err(|e| format!("set cwd to {}: {e}", root.display()))?;
             let config_path = PathBuf::from("config/periods.json");
             let session = std::env::var("SESSION_MODE").unwrap_or_else(|_| "regular".into());
             let tickers = read_watchlist("config/watchlist.txt").unwrap_or_default();

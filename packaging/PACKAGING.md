@@ -1,4 +1,4 @@
-# IBKR Alert — macOS 打包说明
+# IBKR Alert — 打包说明
 
 > 桌面形态：Tauri 2 app，信号引擎嵌在 app 进程内（不是"浏览器 + 外部服务"）。
 > 前端通过 `invoke` 走 Tauri IPC 拿快照 / 读写周期配置，无 HTTP 端口、无浏览器、无跨域。
@@ -21,21 +21,32 @@ ibkr_alert/
 
 ## 开发运行
 
-```bash
-cd src-tauri && cargo tauri dev
+前端联调走 CLI demo：`cargo run -- --demo`（喂假快照起 HTTP API，无窗口）。
+桌面调试走打包脚本产出 `exe/ibkr-alert-app.exe` 后直接运行——与正式运行同一布局、同一判据。
+
+## 打包（Windows 二进制）
+
+入口唯一：`packaging/build.ps1`。
+
+```powershell
+.\packaging\build.ps1
 ```
 
-Tauri 会：跑 `npm --prefix ../web run dev`（Vite 5173）→ 编译 Rust → 开窗口。
-窗口里前端 `invoke('get_snapshot')` → Tauri command 读共享快照 → 返回。
+脚本跑 `tauri build --no-bundle`（不产 msi/nsis），把独立 exe 复制到 `exe/ibkr-alert-app.exe`（免安装，依赖系统 WebView2）。
+macOS 仍可用 `cd src-tauri && ../web/node_modules/.bin/tauri build` 产出 `.app` / `.dmg`；图标全套由 `npx tauri icon` 生成（`web/node_modules/@tauri-apps/cli`）。
 
-## 打包
+## 目录布局
 
-```bash
-cd src-tauri && cargo tauri build
+```
+<项目根>/
+├── exe/       打包二进制（ibkr-alert-app.exe）
+├── data/      运行时文件统一目录：state.json、contracts.json、.ibkr-alert.lock
+├── config/    稳定配置（watchlist/periods/signals/alerts/overnight_disabled，.env 除外）
+└── src-tauri/ Tauri 桌面入口（中间产物在 target/）
 ```
 
-产出 `src-tauri/target/release/bundle/macos/IBKR Alert.app`（+ .dmg）。
-图标全套由 `npx tauri icon` 生成（`web/node_modules/@tauri-apps/cli`）。
+启动时 cwd 固定切到项目根，判据唯一：exe 位于 `<项目根>/exe/`，其上一级即项目根；
+不向上探测、不读环境变量、不依赖启动时 cwd。
 
 ## 前置（运行时）
 

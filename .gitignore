@@ -2,12 +2,11 @@
 /src-tauri/target/
 /.env
 /config/.env
-/state/
 /data/
+/exe/
 /web/node_modules/
 /web/dist/
 *.log
 .DS_Store
-/.ibkr-alert.lock
 /IBKR Alert.app/
 /IBKR Alert_*.dmg
