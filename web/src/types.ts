@@ -102,8 +102,8 @@ export interface Snapshot {
   stateRecords: StateRecord[];
   logs: LogEntry[];
   pacingCount: number;
-  /** 每票提醒配置：{票: [周期]}，默认全关 */
-  alerts: Record<string, string[]>;
+  /** 每票提醒配置：{票: {组id: [周期]}}，默认全关 */
+  alerts: Record<string, Record<string, string[]>>;
   /** 当前标的清单 */
   watchlist: string[];
   /** 信号规则（signals.json） */

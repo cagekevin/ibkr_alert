@@ -47,7 +47,7 @@ export default function App() {
   const [clock, setClock] = useState('');
   const [historyOpen, setHistoryOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'monitor' | 'push' | 'logs' | 'config'>('monitor');
-  const [alerts, setAlerts] = useState<Record<string, string[]>>({});
+  const [alerts, setAlerts] = useState<Record<string, Record<string, string[]>>>({});
   const alertsTouched = useRef(false);
   const [watchlist, setWatchlist] = useState<string[]>([]);
   const watchlistTouched = useRef(false);
@@ -96,7 +96,7 @@ export default function App() {
   const snap: Snapshot = data;
   const cm = connMeta[snap.connState] ?? connMeta.failed;
   const cfg = periodCfg.config;
-  const cols = cfg?.groups.flatMap((g) => g.members.map((m) => m.period)) ?? [];
+  const cols = cfg?.groups.flatMap((g) => g.members.map((m) => ({ group: g.id, period: m.period }))) ?? [];
 
   // 告警按北京时间自然日分块：今天/昨天展开，更早折叠进历史。
   const byDay = new Map<string, DiscordMessage[]>();
@@ -113,14 +113,16 @@ export default function App() {
   const historyDays = days.filter((d) => d !== today && d !== yesterday);
   const historyCount = historyDays.reduce((n, d) => n + byDay.get(d)!.length, 0);
 
-  const toggleAlert = async (ticker: string, period: string) => {
+  const toggleAlert = async (ticker: string, groupId: string, period: string) => {
     alertsTouched.current = true;
-    const next: Record<string, string[]> = JSON.parse(JSON.stringify(alerts));
-    const cur = new Set(next[ticker] ?? []);
+    const next: Record<string, Record<string, string[]>> = JSON.parse(JSON.stringify(alerts));
+    const groups = { ...(next[ticker] ?? {}) };
+    const cur = new Set(groups[groupId] ?? []);
     const turningOn = !cur.has(period);
     if (turningOn) cur.add(period); else cur.delete(period);
-    if (cur.size === 0) delete next[ticker]; else next[ticker] = [...cur];
-    setAlerts(next); // 乐观更新：勾立刻变，不等快照轮询
+    if (cur.size === 0) delete groups[groupId]; else groups[groupId] = [...cur];
+    if (Object.keys(groups).length === 0) delete next[ticker]; else next[ticker] = groups;
+    setAlerts(next); // 乐观更新
     try {
       await invoke('set_alerts', { alerts: next });
       setToast(`${ticker} ${periodLabel(period)} 提醒已${turningOn ? '开启' : '关闭'}`);
@@ -281,30 +283,30 @@ export default function App() {
                 </tr>
                 <tr className="bg-[#0B0E14] text-gray-500 border-b border-[#1F2937]">
                   <th className="py-1 px-3" />
-                  {cols.map((p) => <th key={p} className="py-1 px-2 text-center border-l border-[#1F2937]/60">{periodLabel(p)}</th>)}
+                  {cols.map((c) => <th key={`${c.group}-${c.period}`} className="py-1 px-2 text-center border-l border-[#1F2937]/60">{periodLabel(c.period)}</th>)}
                   <th className="py-1 px-3" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1F2937]/70">
-                {snap.tickers.map((t) => {
-                  const on = new Set(alerts[t.symbol] ?? []);
-                  return (
-                    <tr key={t.symbol} className="hover:bg-[#172033]">
-                      <td className="py-1.5 px-3 font-bold text-white whitespace-nowrap">
-                        <span className="cursor-pointer" onClick={() => setSelected(t)}>{t.symbol}</span>
-                        <button onClick={() => removeTicker(t.symbol)} title="从清单删除" className="ml-2 text-gray-600 hover:text-rose-400 font-normal">×</button>
-                      </td>
-                      {cols.map((p) => (
-                        <td key={p} className="py-1 px-2 text-center border-l border-[#1F2937]/60">
-                          <button onClick={() => toggleAlert(t.symbol, p)} className={`px-2 py-0.5 rounded border transition ${on.has(p) ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300' : 'bg-[#0B0E14] border-[#1F2937] text-gray-600 hover:text-gray-400'}`}>
-                            {on.has(p) ? '✓' : '□'}
+                {snap.tickers.map((t) => (
+                  <tr key={t.symbol} className="hover:bg-[#172033]">
+                    <td className="py-1.5 px-3 font-bold text-white whitespace-nowrap">
+                      <span className="cursor-pointer" onClick={() => setSelected(t)}>{t.symbol}</span>
+                      <button onClick={() => removeTicker(t.symbol)} title="从清单删除" className="ml-2 text-gray-600 hover:text-rose-400 font-normal">×</button>
+                    </td>
+                    {cols.map((c) => {
+                      const on = (alerts[t.symbol]?.[c.group] ?? []).includes(c.period);
+                      return (
+                        <td key={`${c.group}-${c.period}`} className="py-1 px-2 text-center border-l border-[#1F2937]/60">
+                          <button onClick={() => toggleAlert(t.symbol, c.group, c.period)} className={`px-2 py-0.5 rounded border transition ${on ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300' : 'bg-[#0B0E14] border-[#1F2937] text-gray-600 hover:text-gray-400'}`}>
+                            {on ? '✓' : '□'}
                           </button>
                         </td>
-                      ))}
-                      <td className="py-1.5 px-3 text-right border-l border-[#1F2937]"><StatusBadge s={t.alertStatus} /></td>
-                    </tr>
-                  );
-                })}
+                      );
+                    })}
+                    <td className="py-1.5 px-3 text-right border-l border-[#1F2937]"><StatusBadge s={t.alertStatus} /></td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
@@ -463,7 +465,7 @@ export default function App() {
               {selected.errorMsg && <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-300 flex gap-2"><AlertOctagon className="w-4 h-4 shrink-0" /><span>{selected.errorMsg}</span></div>}
               <div className="p-3 rounded-lg bg-[#0B0E14] border border-[#1F2937] space-y-2 font-mono text-[11px]">
                 <div className="flex justify-between"><span className="text-gray-500">状态</span><StatusBadge s={selected.alertStatus} /></div>
-                <div className="flex justify-between"><span className="text-gray-500">提醒周期</span><span className="text-emerald-300">{(alerts[selected.symbol] ?? []).map(periodLabel).join(', ') || '未开启'}</span></div>
+                <div className="flex justify-between"><span className="text-gray-500">提醒周期</span><span className="text-emerald-300">{Object.entries(alerts[selected.symbol] ?? {}).flatMap(([g, ps]) => ps.map((p) => `${g}:${periodLabel(p)}`)).join(', ') || '未开启'}</span></div>
               </div>
               <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed">
                 <div className="font-mono font-bold mb-1 flex items-center gap-1.5"><AlertTriangle className="w-3.5 h-3.5" />精度提醒</div>
