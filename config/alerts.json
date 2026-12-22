@@ -1,6 +1,10 @@
 {
   "QQQ": {
-    "daily": ["30m"],
-    "weekly": ["2h"]
+    "alarm": true,
+    "periods": {
+      "daily": ["30m"],
+      "weekly": ["2h"]
+    },
+    "indicator_ids": ["cd_daily_trend"]
   }
 }

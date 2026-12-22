@@ -41,7 +41,7 @@ export interface DiscordMessage {
   dedupKey: string;
   status: 'delivered' | 'failed';
   /** 命中规则文案 */
-  ruleLabel: string;
+  indicatorLabel: string;
   difChange: string;
   sentAt: string;
 }
@@ -67,16 +67,17 @@ export interface LogEntry {
 export type SignalCondition =
   | { indicator: 'cd_buy' }
   | { indicator: 'trend_up'; period: string }
-  | { indicator: 'ema50_near'; ema_n: number; atr_n: number; atr_mult: number };
+  | { indicator: 'ema50_near'; ema_n: number; atr_n: number; atr_mult: number }
+  | { indicator: 'macd_cross' };
 
-/** 信号规则：所有条件同时命中才算信号 */
-export interface SignalRule {
+/** 指标：一条完整判定，内部零件同时命中才算命中 */
+export interface Indicator {
   id: string;
   label: string;
   all: SignalCondition[];
 }
 
-export interface SignalRules { rules: SignalRule[]; }
+export interface IndicatorConfig { indicators: Indicator[]; }
 
 export interface PeriodConfig {
   groups: {
@@ -102,10 +103,10 @@ export interface Snapshot {
   stateRecords: StateRecord[];
   logs: LogEntry[];
   pacingCount: number;
-  /** 每票提醒配置：{票: {组id: [周期]}}，默认全关 */
-  alerts: Record<string, Record<string, string[]>>;
+  /** 每票配置：{票: {alarm: 是否推, periods: {组id: [周期]}, indicator_ids: [指标id]}} */
+  alerts: Record<string, { alarm: boolean; periods: Record<string, string[]>; indicator_ids: string[] }>;
   /** 当前标的清单 */
   watchlist: string[];
-  /** 信号规则（signals.json） */
-  rules: SignalRules;
+  /** 指标库（signals.json） */
+  indicators: IndicatorConfig;
 }

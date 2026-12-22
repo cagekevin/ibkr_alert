@@ -130,9 +130,9 @@ pub fn trend_for_signal_date(
     crate::pivot::trend_at(pivots, as_of)
 }
 
-// ---------- 信号规则（config/signals.json）：指标可组合，不在代码里写死 ----------
+// ---------- 指标（config/signals.json）：一条指标 = 一条完整判定，内部零件不对外 ----------
 
-/// 一个条件 = 一个指标的命中。参数只放数值，避免任意 JSON 结构（零正则、结构优先）。
+/// 指标内部零件（不对外暴露，用户只看到「指标」）。参数只放数值（零正则、结构优先）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "indicator", rename_all = "snake_case")]
 pub enum Condition {
@@ -142,24 +142,26 @@ pub enum Condition {
     TrendUp { period: String },
     /// 价格靠近 EMA：|close − EMA(n)| ≤ atr_mult × ATR(atr_n)。参数全在配置里。
     Ema50Near { ema_n: usize, atr_n: usize, atr_mult: f64 },
+    /// MACD 金叉：DIF（CdFrame.d）上穿 DEA（CdFrame.a），当根命中。
+    MacdCross,
 }
 
-/// 一条规则：所有条件同时命中才算信号。
+/// 一条指标：所有内部零件同时命中才算命中。用户看到的就是这一条。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Rule {
+pub struct Indicator {
     pub id: String,
     /// 展示文案（推送标题/前端），如「日线趋势 + CD 买入」。
     pub label: String,
     pub all: Vec<Condition>,
 }
 
-/// 全部规则配置。
+/// 指标库配置。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct RuleConfig {
-    pub rules: Vec<Rule>,
+pub struct IndicatorConfig {
+    pub indicators: Vec<Indicator>,
 }
 
-impl RuleConfig {
+impl IndicatorConfig {
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow!("read {}: {e}", path.display()))?;
@@ -183,23 +185,23 @@ impl RuleConfig {
     }
     fn validate(&self) -> Result<()> {
         let mut ids = std::collections::HashSet::new();
-        for r in &self.rules {
-            if r.id.trim().is_empty() { return Err(anyhow!("empty rule id")); }
-            if !ids.insert(r.id.as_str()) { return Err(anyhow!("duplicate rule id: {}", r.id)); }
-            if r.all.is_empty() { return Err(anyhow!("rule {} has no conditions", r.id)); }
-            for c in &r.all {
+        for ind in &self.indicators {
+            if ind.id.trim().is_empty() { return Err(anyhow!("empty indicator id")); }
+            if !ids.insert(ind.id.as_str()) { return Err(anyhow!("duplicate indicator id: {}", ind.id)); }
+            if ind.all.is_empty() { return Err(anyhow!("indicator {} has no parts", ind.id)); }
+            for c in &ind.all {
                 match c {
                     Condition::TrendUp { period } => {
                         if crate::ibkr::period_minutes(period).is_none() {
-                            return Err(anyhow!("rule {}: unknown trend period '{period}'", r.id));
+                            return Err(anyhow!("indicator {}: unknown trend period '{period}'", ind.id));
                         }
                     }
                     Condition::Ema50Near { ema_n, atr_n, atr_mult } => {
                         if *ema_n < 2 || *atr_n < 2 || !atr_mult.is_finite() || *atr_mult <= 0.0 {
-                            return Err(anyhow!("rule {}: ema_n/atr_n ≥2, atr_mult positive finite", r.id));
+                            return Err(anyhow!("indicator {}: ema_n/atr_n ≥2, atr_mult positive finite", ind.id));
                         }
                     }
-                    Condition::CdBuy => {}
+                    Condition::CdBuy | Condition::MacdCross => {}
                 }
             }
         }
@@ -207,11 +209,11 @@ impl RuleConfig {
     }
 }
 
-/// 所有规则里 `TrendUp{period}` 指定的趋势周期（去重，拉数的唯一来源）。
-pub fn trend_periods(rules: &RuleConfig) -> Vec<String> {
+/// 所有指标里 `TrendUp{period}` 指定的趋势周期（去重，拉数的唯一来源）。
+pub fn trend_periods(cfg: &IndicatorConfig) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in &rules.rules {
-        for c in &rule.all {
+    for ind in &cfg.indicators {
+        for c in &ind.all {
             if let Condition::TrendUp { period } = c {
                 if !out.contains(period) {
                     out.push(period.clone());
@@ -234,7 +236,7 @@ pub fn active_periods_for(
     }
     let enabled = alerts
         .get(ticker)
-        .and_then(|gs| gs.get(group.id.as_str()))
+        .and_then(|a| a.periods.get(group.id.as_str()))
         .cloned()
         .unwrap_or_default();
     group.members.iter()
@@ -248,12 +250,12 @@ pub fn active_periods_for(
 /// 不笛卡尔积、不给未勾选的票多拉 trend 周期。
 pub fn needed_pairs(
     pcfg: &PeriodConfig,
-    rules: &RuleConfig,
+    indicators: &IndicatorConfig,
     alerts: &crate::api::Alerts,
     tickers: &[String],
     fired_groups: &[String],
 ) -> Vec<(String, String)> {
-    let trends = trend_periods(rules);
+    let trends = trend_periods(indicators);
     let mut out: Vec<(String, String)> = Vec::new();
     for ticker in tickers {
         for g in &pcfg.groups {
@@ -275,14 +277,17 @@ pub fn needed_pairs(
     out
 }
 
-/// 评估一条规则在某一根 bar 上是否命中。所有指标结果由调用方预计算好传进来（纯函数）。
-/// `trend` 是规则里 TrendUp{period} 指定周期的趋势（调用方已按该周期对齐并算好）。
+/// 评估一条指标在某一根 bar 上是否命中。所有零件结果由调用方预计算好传进来（纯函数）。
+/// `trend` 是 TrendUp{period} 指定周期的趋势（调用方已按该周期对齐并算好）。
 /// `ema_near[i]` 是预计算好的 EMA 靠近命中序列。
-pub fn rule_hit(rule: &Rule, i: usize, cd: &[CdFrame], trend: Trend, ema_near: &[bool]) -> bool {
-    rule.all.iter().all(|c| match c {
+pub fn indicator_hit(ind: &Indicator, i: usize, cd: &[CdFrame], trend: Trend, ema_near: &[bool]) -> bool {
+    ind.all.iter().all(|c| match c {
         Condition::CdBuy => cd.get(i).map(|f| f.buy).unwrap_or(false),
         Condition::TrendUp { .. } => trend == Trend::Up,
         Condition::Ema50Near { .. } => ema_near.get(i).copied().unwrap_or(false),
+        Condition::MacdCross => i > 0
+            && cd.get(i - 1).is_some_and(|p| p.d < p.a)
+            && cd.get(i).is_some_and(|c| c.d >= c.a),
     })
 }
 
@@ -298,9 +303,9 @@ pub struct Signal {
     /// DIF 前一根 / 当前根（展示「|DIF| 缩小」用；首根没有前一根则为 None）。
     pub dif_prev: Option<f64>,
     pub dif_cur: Option<f64>,
-    /// 命中的规则 id 与展示文案。
-    pub rule_id: String,
-    pub rule_label: String,
+    /// 命中的指标 id 与展示文案。
+    pub indicator_id: String,
+    pub indicator_label: String,
 }
 
 #[cfg(test)]
@@ -383,20 +388,24 @@ mod tests {
                 },
             ],
         };
-        let rules = RuleConfig {
-            rules: vec![Rule {
+        let indicators = IndicatorConfig {
+            indicators: vec![Indicator {
                 id: "r".into(), label: "r".into(),
                 all: vec![Condition::TrendUp { period: "daily".into() }, Condition::CdBuy],
             }],
         };
         let mut alerts = crate::api::Alerts::new();
-        alerts.insert("QQQ".into(), std::collections::BTreeMap::from([
-            ("daily".into(), vec!["30m".into(), "daily".into()]),
-            ("weekly".into(), vec!["daily".into()]),
-        ]));
+        alerts.insert("QQQ".into(), crate::api::TickerAlert {
+            alarm: true,
+            periods: std::collections::BTreeMap::from([
+                ("daily".into(), vec!["30m".into(), "daily".into()]),
+                ("weekly".into(), vec!["daily".into()]),
+            ]),
+            indicator_ids: vec!["r".into()],
+        });
         let tickers = vec!["QQQ".into(), "AAPL".into()]; // AAPL 未勾选
         let fired = vec!["daily".into(), "weekly".into()];
-        let pairs = needed_pairs(&pcfg, &rules, &alerts, &tickers, &fired);
+        let pairs = needed_pairs(&pcfg, &indicators, &alerts, &tickers, &fired);
         assert_eq!(pairs, vec![
             ("QQQ".into(), "30m".into()),
             ("QQQ".into(), "daily".into()),
@@ -408,19 +417,38 @@ mod tests {
     #[test]
     fn needed_pairs_skips_group_with_no_active_member() {
         let pcfg = cfg(); // daily 组 30m 开，weekly 组整组关
-        let rules = RuleConfig {
-            rules: vec![Rule {
+        let indicators = IndicatorConfig {
+            indicators: vec![Indicator {
                 id: "r".into(), label: "r".into(),
                 all: vec![Condition::TrendUp { period: "daily".into() }, Condition::CdBuy],
             }],
         };
         let mut alerts = crate::api::Alerts::new();
-        alerts.insert("QQQ".into(), std::collections::BTreeMap::from([
-            ("daily".into(), vec!["30m".into()]),
-        ]));
-        let pairs = needed_pairs(&pcfg, &rules, &alerts, &["QQQ".into()], &["daily".into()]);
+        alerts.insert("QQQ".into(), crate::api::TickerAlert {
+            alarm: true,
+            periods: std::collections::BTreeMap::from([
+                ("daily".into(), vec!["30m".into()]),
+            ]),
+            indicator_ids: vec!["r".into()],
+        });
+        let pairs = needed_pairs(&pcfg, &indicators, &alerts, &["QQQ".into()], &["daily".into()]);
         assert_eq!(pairs, vec![("QQQ".into(), "30m".into()), ("QQQ".into(), "daily".into())]);
         // 空组 fired 不产出任何 key（不拉 trend）
-        assert!(needed_pairs(&pcfg, &rules, &alerts, &["QQQ".into()], &["weekly".into()]).is_empty());
+        assert!(needed_pairs(&pcfg, &indicators, &alerts, &["QQQ".into()], &["weekly".into()]).is_empty());
+    }
+
+    #[test]
+    fn macd_cross_hit_on_dif_crossing_dea() {
+        use crate::cd::CdFrame;
+        let ind = Indicator {
+            id: "macd".into(), label: "MACD 金叉".into(),
+            all: vec![Condition::MacdCross],
+        };
+        let cd = vec![
+            CdFrame { d: 1.0, a: 2.0, ..Default::default() }, // 前根 DIF<DEA
+            CdFrame { d: 2.5, a: 2.0, ..Default::default() }, // 当根 DIF≥DEA → 金叉
+        ];
+        assert!(indicator_hit(&ind, 1, &cd, Trend::Unknown, &[]));
+        assert!(!indicator_hit(&ind, 0, &cd, Trend::Unknown, &[])); // 首根无前根
     }
 }

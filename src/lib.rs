@@ -43,8 +43,8 @@ struct AppConfig {
     fail_alert_n: u32,
     /// 每票提醒配置（唯一真相源 config/alerts.json）。
     alerts: api::Alerts,
-    /// 信号规则（唯一真相源 config/signals.json）。
-    rules: signal::RuleConfig,
+    /// 指标库（唯一真相源 config/signals.json）。
+    indicators: signal::IndicatorConfig,
 }
 
 /// 从 config/.env 读 SESSION_MODE（不经进程 env 快照，支持运行时切换）。
@@ -113,7 +113,7 @@ fn load_config() -> Result<AppConfig> {
         overnight_disabled: read_overnight_disabled("config/overnight_disabled.txt"),
         fail_alert_n: env_or("DISCORD_FAIL_ALERT_N", "3").parse().unwrap_or(3),
         alerts: api::read_alerts(std::path::Path::new("config/alerts.json")),
-        rules: signal::RuleConfig::load(std::path::Path::new("config/signals.json"))?,
+        indicators: signal::IndicatorConfig::load(std::path::Path::new("config/signals.json"))?,
     })
 }
 
@@ -195,7 +195,7 @@ async fn scan_period_replay(
         let mut sig = signal::Signal {
             ticker: ticker.into(), period: period.into(), signal_time: String::new(), nth: 0,
             dif_prev: if i > 0 { Some(cd[i - 1].d) } else { None }, dif_cur: Some(cd[i].d),
-            rule_id: "cd_daily_trend".into(), rule_label: "日线趋势 + CD 买入".into(),
+            indicator_id: "cd_daily_trend".into(), indicator_label: "日线趋势 + CD 买入".into(),
         };
         let bar_ts = bar.ts_utc.unix_timestamp().to_string();
         let key = state::SeenKey {
@@ -282,7 +282,7 @@ pub async fn run_resident(
         s.conn_state = "connected".into();
         s.local_time = api::bj_now_string();
         s.alerts = cfg.alerts.clone();
-        s.rules = cfg.rules.clone();
+        s.indicators = cfg.indicators.clone();
     }
     info!(address = cfg.ibkr.address(), mode = cfg.session_mode.as_str(), "connected to IBKR");
 
@@ -322,18 +322,18 @@ pub async fn run_resident(
                 let mut s = shared.write().unwrap();
                 s.watchlist = w;
             }
-            match signal::RuleConfig::load(std::path::Path::new("config/signals.json")) {
-                Ok(r) if r != cfg.rules => {
-                    info!(n = r.rules.len(), "signal rules reloaded");
-                    cfg.rules = r.clone();
+            match signal::IndicatorConfig::load(std::path::Path::new("config/signals.json")) {
+                Ok(r) if r != cfg.indicators => {
+                    info!(n = r.indicators.len(), "indicators reloaded");
+                    cfg.indicators = r.clone();
                     let mut s = shared.write().unwrap();
-                    s.rules = r;
+                    s.indicators = r;
                 }
                 Err(e) => warn!("reload signals.json failed: {e} (keeping current)"),
                 _ => {}
             }
         }
-        // periods.json 一轮只读一次，与 alerts/rules/tickers/session_mode 一起在 tick 前冻结；
+        // periods.json 一轮只读一次，与 alerts/indicators/tickers/session_mode 一起在 tick 前冻结；
         // 触发（sched.tick）与物化/判定（run_scan）共用这一份快照。
         let pcfg = signal::PeriodConfig::load(std::path::Path::new(config_path))
             .unwrap_or_else(|e| {
@@ -427,7 +427,7 @@ fn rebuild_messages_from_state(
                 count: 0,
                 dedup_key: format!("{}|{}|{}", k.ticker, k.period, k.bar_ts),
                 status: "delivered".into(),
-                rule_label: "历史信号".into(),
+                indicator_label: "历史信号".into(),
                 dif_change: "—".into(),
                 sent_at,
             },
@@ -467,25 +467,29 @@ fn accumulate_hit(
     bar_ts: &str,
     sent: bool,
     mark: bool,
+    alarm_on: bool,
 ) {
     let mut s = shared.write().unwrap();
-    let msg_id = format!("msg-{}", s.messages.len() + 1);
-    s.messages.push(api::DiscordMessage {
-        id: msg_id,
-        ticker: ticker.into(),
-        timeframe: period.into(),
-        signal_time: sig.signal_time.clone(),
-        trend_ref: "高一级 5ATR 高低点抬高".into(),
-        count: sig.nth,
-        dedup_key: format!("{ticker}|{period}|{bar_ts}"),
-        status: if sent { "delivered" } else { "failed" }.into(),
-        rule_label: sig.rule_label.clone(),
-        dif_change: match (sig.dif_prev, sig.dif_cur) {
-            (Some(p), Some(c)) => format!("|DIF|: {:.2} → {:.2}", p.abs(), c.abs()),
-            _ => "--".into(),
-        },
-        sent_at: api::bj_now_string(),
-    });
+    // 闹钟关 = 不推送记录（不是失败）；格子照常拉数、判定，signals 仍标 hit。
+    if alarm_on {
+        let msg_id = format!("msg-{}", s.messages.len() + 1);
+        s.messages.push(api::DiscordMessage {
+            id: msg_id,
+            ticker: ticker.into(),
+            timeframe: period.into(),
+            signal_time: sig.signal_time.clone(),
+            trend_ref: "高一级 5ATR 高低点抬高".into(),
+            count: sig.nth,
+            dedup_key: format!("{ticker}|{period}|{bar_ts}"),
+            status: if sent { "delivered" } else { "failed" }.into(),
+            indicator_label: sig.indicator_label.clone(),
+            dif_change: match (sig.dif_prev, sig.dif_cur) {
+                (Some(p), Some(c)) => format!("|DIF|: {:.2} → {:.2}", p.abs(), c.abs()),
+                _ => "--".into(),
+            },
+            sent_at: api::bj_now_string(),
+        });
+    }
     if let Some(row) = s.tickers.iter_mut().find(|r| r.symbol == ticker) {
         row.signals.insert(
             period.into(),
@@ -548,23 +552,6 @@ mod config_tests {
         assert!(text.contains("IBKR_PORT=4002"));
         assert!(text.contains("RUST_LOG=info"));
         assert_eq!(text.lines().filter(|l| l.starts_with("SESSION_MODE=")).count(), 1);
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn stale_lock_is_removed_and_live_pid_is_rejected() {
-        let path = std::env::temp_dir().join(format!("ibkr_lock_test_{}.lock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        // 陈旧锁：写一个不存在的 PID（999999）→ 应被清理并重建
-        std::fs::write(&path, "999999").unwrap();
-        let g = fslock_guard::Guard::acquire(&path).unwrap();
-        let pid = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(pid, std::process::id().to_string());
-        drop(g);
-        assert!(!path.exists()); // Drop 清理
-        // live 锁：写当前进程 PID → 应拒绝（真撞锁）
-        std::fs::write(&path, std::process::id().to_string()).unwrap();
-        assert!(fslock_guard::Guard::acquire(&path).is_err());
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -803,7 +790,7 @@ struct ScanCtx<'a> {
 /// Scan 与 Reconnect 统一入口，只差 fired_groups（到点组 vs 全部 active 组）。
 async fn run_scan(fired_groups: &[String], ctx: &mut ScanCtx<'_>) -> Result<()> {
     let pairs = signal::needed_pairs(
-        ctx.pcfg, &ctx.cfg.rules, &ctx.cfg.alerts, ctx.tickers, fired_groups,
+        ctx.pcfg, &ctx.cfg.indicators, &ctx.cfg.alerts, ctx.tickers, fired_groups,
     );
     let bars = BarsTable::materialize(&pairs, ctx.client, ctx.cfg, ctx.shared).await;
     for gid in fired_groups {
@@ -847,7 +834,7 @@ async fn scan_group_live(
     // 结构：period → (pivots, trend_dates)；拉取失败/预热不足用空 → 趋势 Unknown，不猜。
     let mut trend_cache: std::collections::BTreeMap<String, (Vec<pivot::Pivot>, Vec<NaiveDate>)> =
         std::collections::BTreeMap::new();
-    for tp in &signal::trend_periods(&cfg.rules) {
+    for tp in &signal::trend_periods(&cfg.indicators) {
         let Some(BarsValue::Ready(tbars)) = bars.get(ticker, tp, cfg.session_mode) else { continue };
         let tc: Vec<f64> = tbars.iter().map(|b| b.close).collect();
         let th: Vec<f64> = tbars.iter().map(|b| b.high).collect();
@@ -881,10 +868,10 @@ async fn scan_group_live(
         let highs: Vec<f64> = mbars.iter().map(|b| b.high).collect();
         let lows: Vec<f64> = mbars.iter().map(|b| b.low).collect();
         let cd = cd::cd_signals(&closes, &highs, &lows).ok_or_else(|| anyhow!("cd length mismatch"))?;
-        // 预计算规则用到的 EMA 靠近指标（按完整参数去重，同一组参数只算一次）。
+        // 预计算 EMA 靠近零件（按完整参数去重，同一组参数只算一次）。
         let mut ema_cache: std::collections::BTreeMap<String, Vec<bool>> = std::collections::BTreeMap::new();
-        for rule in &cfg.rules.rules {
-            for c in &rule.all {
+        for ind in &cfg.indicators.indicators {
+            for c in &ind.all {
                 if let signal::Condition::Ema50Near { ema_n, atr_n, atr_mult } = c {
                     let key = format!("{ema_n}|{atr_n}|{atr_mult}");
                     ema_cache.entry(key).or_insert_with(|| {
@@ -893,29 +880,33 @@ async fn scan_group_live(
                 }
             }
         }
+        // 本票选中的指标：从指标库按 id 取，缺省 CD（TickerAlert::default 已给 cd_daily_trend）。
+        let selected: Vec<&signal::Indicator> = {
+            let ids = cfg.alerts.get(ticker).map(|a| a.indicator_ids.as_slice()).unwrap_or(&[]);
+            cfg.indicators.indicators.iter().filter(|ind| ids.contains(&ind.id)).collect()
+        };
 
         for (i, bar) in mbars.iter().enumerate() {
             let date = bars::et_date(bar.ts_utc, New_York);
             // 过期信号（早于前一天）不推；该票没开这个周期也不推。
             if date < cutoff_et { continue; }
-            // 遍历所有规则，命中第一条就出信号（同一 bar 只推一次，去重键按 bar_ts）。
-            // 每条规则按自己 TrendUp{period} 取对应趋势序列，跨周期对齐用信号的 ET 日期。
-            let hit_rule = cfg.rules.rules.iter().find(|r| {
-                let ema = r.all.iter().find_map(|c| match c {
+            // 只跑该票选中的指标；命中第一条就出信号（同一 bar 只推一次，去重键按 bar_ts）。
+            let hit_ind = selected.iter().find(|ind| {
+                let ema = ind.all.iter().find_map(|c| match c {
                     signal::Condition::Ema50Near { ema_n, atr_n, atr_mult } =>
                         ema_cache.get(&format!("{ema_n}|{atr_n}|{atr_mult}")),
                     _ => None,
                 }).map(|v| v.as_slice()).unwrap_or(&[]);
-                let trend_period = r.all.iter().find_map(|c| match c {
+                let trend_period = ind.all.iter().find_map(|c| match c {
                     signal::Condition::TrendUp { period } => Some(period.as_str()),
                     _ => None,
                 }).unwrap_or("");
                 let trend = trend_cache.get(trend_period)
                     .map(|(pivots, dates)| signal::trend_for_signal_date(pivots, dates, date))
                     .unwrap_or(pivot::Trend::Unknown);
-                signal::rule_hit(r, i, &cd, trend, ema)
+                signal::indicator_hit(ind, i, &cd, trend, ema)
             });
-            let Some(rule) = hit_rule else { continue };
+            let Some(ind) = hit_ind else { continue };
             let mut sig = signal::Signal {
                 ticker: ticker.into(),
                 period: period.into(),
@@ -923,15 +914,17 @@ async fn scan_group_live(
                 nth: 0,
                 dif_prev: if i > 0 { Some(cd[i - 1].d) } else { None },
                 dif_cur: Some(cd[i].d),
-                rule_id: rule.id.clone(),
-                rule_label: rule.label.clone(),
+                indicator_id: ind.id.clone(),
+                indicator_label: ind.label.clone(),
             };
             let bar_ts = bar.ts_utc.unix_timestamp().to_string();
             let key = state::SeenKey { ticker: ticker.into(), period: period.into(), bar_ts: bar_ts.clone() };
             if st.seen(&key) { continue; }
             sig.signal_time = api::bj_time(bar.ts_utc.unix_timestamp());
             sig.nth = st.seen_at.iter().filter(|(k, _)| k.ticker == ticker && k.period == period).count() as u32 + 1;
-            let sent = if push {
+            // 闹钟总开关：关 = 命中也不推、不写 state（开闹钟后按去重补推）。
+            let alarm_on = cfg.alerts.get(ticker).map(|a| a.alarm).unwrap_or(false);
+            let sent = if push && alarm_on {
                 match notifier.send(&sig).await {
                     Ok(()) => {
                         info!(ticker, period, bar_ts, nth = sig.nth, "pushed to Discord");
@@ -952,80 +945,30 @@ async fn scan_group_live(
                     }
                 }
             } else {
-                info!(ticker, period, bar_ts, nth = sig.nth, "DRY RUN/BASELINE: not pushed");
+                info!(ticker, period, bar_ts, nth = sig.nth, alarm_on, "not pushed");
                 false
             };
             // 写 state 的条件：dry-run 不写；baseline 不推但写（建基线）；
-            // 正常模式只有推送成功才写（失败不标已推，下次补推，真丢不了）。
+            // 正常模式只有闹钟开且推送成功才写（闹钟关/失败不标已推，下次补推）。
             if mark && (!push || sent) {
                 st.mark(key.clone(), Utc::now());
             }
-            // 状态汇聚：命中写进前端快照。messages 记录真实推送结果，signals 标 hit。
-            accumulate_hit(shared, ticker, period, &sig, &bar_ts, sent, mark);
+            // 状态汇聚：命中写进前端快照。闹钟开才记推送记录，signals 照常标 hit。
+            accumulate_hit(shared, ticker, period, &sig, &bar_ts, sent, mark, alarm_on);
             total += 1;
         }
     }
     Ok(total)
 }
 
-/// 进程级单实例锁（文件锁）。撞上就报错退出，不排队。
-fn single_instance_guard() -> Result<fslock_guard::Guard> {
-    std::fs::create_dir_all("data")?;
-    fslock_guard::Guard::acquire("data/.ibkr-alert.lock")
-        .map_err(|e| anyhow!("another instance is running (or lock error): {e}"))
-}
-
-mod fslock_guard {
-    use anyhow::{anyhow, Result};
-    use std::path::Path;
-
-    pub struct Guard {
-        path: std::path::PathBuf,
+/// 进程级单实例锁。用 single-instance crate：Windows 命名 Mutex / Linux abstract socket /
+/// macOS flock，全平台原生、无 PID 判活、无陈旧锁文件。撞上就报错退出，不排队。
+/// Guard 必须持有到 run_resident 结束（进程退出），故返回实例本身。
+fn single_instance_guard() -> Result<single_instance::SingleInstance> {
+    let instance = single_instance::SingleInstance::new("com.ibkralert.desktop.single-instance")
+        .map_err(|e| anyhow!("single-instance lock error: {e}"))?;
+    if !instance.is_single() {
+        return Err(anyhow!("another instance is running"));
     }
-
-    /// 进程是否还活着：kill -0 只探测、不发信号（macOS/Linux 都有 kill）。
-    fn pid_alive(pid: &str) -> bool {
-        std::process::Command::new("kill")
-            .arg("-0")
-            .arg(pid)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-
-    impl Guard {
-        pub fn acquire(path: impl AsRef<Path>) -> Result<Self> {
-            let path = path.as_ref().to_path_buf();
-            if path.exists() {
-                // 锁文件存在：读 PID，进程还活着才是真撞锁；死了就是 SIGTERM/SIGKILL 残留，
-                // 删掉重建。PID 复用概率极低，比每次手动删锁划算。
-                let stale = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .map(|pid| !pid_alive(&pid.to_string()))
-                    .unwrap_or(true); // 读不出 PID（旧格式空文件）→ 当陈旧
-                if stale {
-                    let _ = std::fs::remove_file(&path);
-                } else {
-                    return Err(anyhow!("another instance is running (lock holds a live PID)"));
-                }
-            }
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let _ = write!(f, "{}", std::process::id()); // 写 PID 供下次判活
-                    Ok(Self { path })
-                }
-                Err(e) => Err(anyhow!("{e}")),
-            }
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
+    Ok(instance)
 }

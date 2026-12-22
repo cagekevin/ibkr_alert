@@ -37,9 +37,26 @@ pub fn bj_now_string() -> String {
 
 // ---------- 每票提醒配置（config/alerts.json） ----------
 
-/// 每票提醒配置：{票: {组id: [周期]}}。默认全关——文件不存在 / 票不在表里 = 不推。
-/// 按组存，与 periods.json 对齐：跨组周期重名也不歧义。
-pub type Alerts = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+/// 每票配置：闹钟总开关（命中是否推 Discord）+ 按组存的周期清单（拉哪些周期）。
+/// 一个概念两个属性：格子管「拉什么」，铃铛管「推不推」。
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct TickerAlert {
+    /// 闹钟开关：命中时是否推 Discord（整票总开关），缺省 false（没点就没色）。
+    #[serde(default)]
+    pub alarm: bool,
+    /// 按组存的周期清单，与 periods.json 对齐：跨组周期重名也不歧义。
+    #[serde(default)]
+    pub periods: BTreeMap<String, Vec<String>>,
+    /// 该票选中的指标 id 列表，缺省 [cd_daily_trend]（CD 默认）。
+    #[serde(default = "default_indicator_ids")]
+    pub indicator_ids: Vec<String>,
+}
+
+fn default_indicator_ids() -> Vec<String> { vec!["cd_daily_trend".into()] }
+
+/// 每票提醒配置：{票: {alarm: bool, periods: {组id: [周期]}}}。
+/// 文件不存在 / 票不在表里 = 闹钟关、不拉任何周期。
+pub type Alerts = BTreeMap<String, TickerAlert>;
 
 /// 读 alerts.json。文件不存在 = 空（默认全关）；损坏也返回空 + 由调用方记日志重建。
 pub fn read_alerts(path: &std::path::Path) -> Alerts {
@@ -117,7 +134,7 @@ pub struct Snapshot {
     /// 当前标的清单（watchlist.txt），前端据此增删股票。
     pub watchlist: Vec<String>,
     /// 当前信号规则（signals.json），前端据此显示规则。
-    pub rules: crate::signal::RuleConfig,
+    pub indicators: crate::signal::IndicatorConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,7 +186,7 @@ pub struct DiscordMessage {
     /// delivered / failed
     pub status: String,
     /// 命中的规则展示文案（如「日线趋势 + CD 买入」）。
-    pub rule_label: String,
+    pub indicator_label: String,
     pub dif_change: String,
     pub sent_at: String,
 }
@@ -334,7 +351,7 @@ pub fn live_snapshot(session_mode: &str, tickers: Vec<String>) -> Snapshot {
         pacing_count: 0,
         alerts: Alerts::new(),
         watchlist: Vec::new(),
-        rules: crate::signal::RuleConfig { rules: Vec::new() },
+        indicators: crate::signal::IndicatorConfig { indicators: Vec::new() },
     }
 }
 
@@ -438,21 +455,21 @@ pub fn demo_snapshot() -> Snapshot {
             id: "msg-1".into(), ticker: "NVDA".into(), timeframe: "30m".into(),
             signal_time: "2026-12-21 14:30 ET".into(),
             trend_ref: "日线趋势在 (5ATR 高低点抬高)".into(), count: 2,
-            dedup_key: "NVDA|30m|1766345400".into(), status: "delivered".into(), rule_label: "日线趋势 + CD 买入".into(),
+            dedup_key: "NVDA|30m|1766345400".into(), status: "delivered".into(), indicator_label: "日线趋势 + CD 买入".into(),
             dif_change: "|DIF|: 0.42 → 0.39 (缩小 7.1% ≥ 1%)".into(), sent_at: "2026-12-22 03:31:04 北京时间".into(),
         },
         DiscordMessage {
             id: "msg-2".into(), ticker: "AAPL".into(), timeframe: "1h".into(),
             signal_time: "2026-12-21 14:00 ET".into(),
             trend_ref: "日线趋势在 (5ATR 高低点抬高)".into(), count: 1,
-            dedup_key: "AAPL|1h|1766343600".into(), status: "delivered".into(), rule_label: "日线趋势 + CD 买入".into(),
+            dedup_key: "AAPL|1h|1766343600".into(), status: "delivered".into(), indicator_label: "日线趋势 + CD 买入".into(),
             dif_change: "|DIF|: 0.81 → 0.77 (缩小 4.9% ≥ 1%)".into(), sent_at: "2026-12-22 03:01:02 北京时间".into(),
         },
         DiscordMessage {
             id: "msg-3".into(), ticker: "QQQ".into(), timeframe: "2h".into(),
             signal_time: "2026-12-21 12:00 ET".into(),
             trend_ref: "日线趋势在 (5ATR 高低点抬高)".into(), count: 1,
-            dedup_key: "QQQ|2h|1766336400".into(), status: "delivered".into(), rule_label: "日线趋势 + CD 买入".into(),
+            dedup_key: "QQQ|2h|1766336400".into(), status: "delivered".into(), indicator_label: "日线趋势 + CD 买入".into(),
             dif_change: "|DIF|: 1.12 → 1.04 (缩小 7.1% ≥ 1%)".into(), sent_at: "2026-12-22 01:01:05 北京时间".into(),
         },
     ];
@@ -499,6 +516,6 @@ pub fn demo_snapshot() -> Snapshot {
         pacing_count: 24,
         alerts: Alerts::new(),
         watchlist: Vec::new(),
-        rules: crate::signal::RuleConfig { rules: Vec::new() },
+        indicators: crate::signal::IndicatorConfig { indicators: Vec::new() },
     }
 }

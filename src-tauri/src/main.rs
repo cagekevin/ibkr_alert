@@ -41,9 +41,9 @@ fn get_session_mode() -> Result<String, String> {
 
 /// 设置信号规则：写 config/signals.json，引擎每轮重载，下一轮生效（不重启）。
 #[tauri::command]
-fn set_rules(rules: signal::RuleConfig) -> Result<signal::RuleConfig, String> {
-    rules.save(std::path::Path::new("config/signals.json")).map_err(|e| e.to_string())?;
-    Ok(rules)
+fn set_indicators(indicators: signal::IndicatorConfig) -> Result<signal::IndicatorConfig, String> {
+    indicators.save(std::path::Path::new("config/signals.json")).map_err(|e| e.to_string())?;
+    Ok(indicators)
 }
 
 /// 设置标的清单：写 config/watchlist.txt，引擎每轮重载，下一轮生效（不重启）。
@@ -59,7 +59,7 @@ fn set_watchlist(watchlist: Vec<String>) -> Result<Vec<String>, String> {
     Ok(watchlist)
 }
 
-/// 设置每票提醒配置：写 config/alerts.json，引擎每轮重载，下一轮生效（不重启）。
+/// 设置每票配置（闹钟开关 + 周期清单）：写 config/alerts.json，引擎每轮重载，下一轮生效（不重启）。
 #[tauri::command]
 fn set_alerts(alerts: api::Alerts) -> Result<api::Alerts, String> {
     api::write_alerts(std::path::Path::new("config/alerts.json"), &alerts)
@@ -117,7 +117,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot, get_periods, set_periods,
-            get_session_mode, set_session_mode, set_alerts, set_watchlist, set_rules,
+            get_session_mode, set_session_mode, set_alerts, set_watchlist, set_indicators,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
