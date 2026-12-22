@@ -90,6 +90,7 @@ export default function App() {
   const [sessionMode, setSessionMode] = useState<string | null>(null);
   const [clock, setClock] = useState('');
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const [activeTab, setActiveTab] = useState<'monitor' | 'logs' | 'config'>('monitor');
   const { draft: alerts, edit: editAlerts } = useTouchedDraft(
     data?.alerts,
@@ -269,45 +270,109 @@ export default function App() {
   const filteredLogs =
     logFilter === '全部' ? snap.logs : snap.logs.filter((l) => l.bucket === logFilter);
 
-  const renderAlert = (m: DiscordMessage) => {
-    const failed = m.status === 'failed';
+  // 同票+周期+指标 合成一组：折叠态显示次数/时间跨度/迷你时间轴，展开态按小时列时刻。
+  const groupKey = (m: DiscordMessage) => `${m.ticker}|${m.timeframe}|${m.indicatorLabel}`;
+  const minuteOf = (s: string) => {
+    const h = Number(s.slice(11, 13));
+    const mi = Number(s.slice(14, 16));
+    return h * 60 + mi;
+  };
+  const renderSignalGroup = (key: string, items: DiscordMessage[]) => {
+    const sorted = items.slice().sort((a, b) => a.signalTime.localeCompare(b.signalTime));
+    const first = sorted[0];
+    const last = sorted[sorted.length - 1];
+    const failCount = sorted.filter((m) => m.status === 'failed').length;
+    const open = expandedGroups.has(key);
+    const span = Math.max(1, minuteOf(last.signalTime) - minuteOf(first.signalTime));
+    const minute = (m: DiscordMessage) => minuteOf(m.signalTime);
+    const byHour = new Map<number, DiscordMessage[]>();
+    for (const m of sorted) {
+      const h = Number(m.signalTime.slice(11, 13));
+      const arr = byHour.get(h) ?? [];
+      arr.push(m);
+      byHour.set(h, arr);
+    }
+    const hours = [...byHour.entries()].sort(([a], [b]) => b - a);
     return (
-      <div
-        key={m.id}
-        className={`px-3.5 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono tabular-nums transition-colors ${
-          failed ? 'bg-rose-500/5 hover:bg-rose-500/10' : 'hover:bg-slate-800/50'
-        }`}
-      >
-        <span className="text-slate-400">{m.signalTime.slice(11, 16)}</span>
-        <span className="font-semibold text-white">{m.ticker}</span>
-        <span className="px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 text-[10px]">
-          {periodLabel(m.timeframe)}
-        </span>
-        <span className="text-emerald-300">{m.indicatorLabel}</span>
-        {failed && (
-          <span className="ml-auto px-1.5 py-0.5 rounded border border-rose-500/30 bg-rose-500/15 text-rose-300 text-[10px]">
-            推送失败
-          </span>
+      <div key={key} className="border-b border-slate-800/60 last:border-b-0">
+        <button
+          type="button"
+          onClick={() => setExpandedGroups((prev) => {
+            const next = new Set(prev);
+            if (next.has(key)) next.delete(key); else next.add(key);
+            return next;
+          })}
+          className="w-full px-3.5 py-2 text-left hover:bg-slate-800/40 transition"
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono tabular-nums">
+            <span className="font-semibold text-white">{last.ticker}</span>
+            <span className="px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 text-[10px]">{periodLabel(last.timeframe)}</span>
+            <span className={failCount ? 'text-rose-300' : 'text-emerald-300'}>{last.indicatorLabel}</span>
+            <span className="text-slate-400">×{sorted.length}</span>
+            <span className="text-slate-500 text-[11px]">{first.signalTime.slice(11, 16)} → {last.signalTime.slice(11, 16)}</span>
+            {failCount > 0 && <span className="text-rose-300 text-[10px]">失败 {failCount}</span>}
+            <span className={`ml-auto text-slate-500 transition-transform ${open ? 'rotate-180' : ''}`}>▾</span>
+          </div>
+          <div className="mt-1.5 relative h-2 ml-0.5">
+            <span className="absolute left-0 right-0 top-1/2 h-px bg-slate-700/70" />
+            {sorted.map((m, i) => (
+              <span
+                key={m.id + i}
+                title={`${m.signalTime.slice(11, 16)} ${m.status === 'failed' ? '推送失败' : ''}`}
+                className={`absolute top-1/2 w-1.5 h-1.5 rounded-full -translate-y-1/2 -translate-x-1/2 ${
+                  m.status === 'failed' ? 'bg-rose-400' : 'bg-emerald-400/80'
+                }`}
+                style={{ left: `${((minute(m) - minuteOf(first.signalTime)) / span) * 100}%` }}
+              />
+            ))}
+          </div>
+        </button>
+        {open && (
+          <div className="px-3.5 pb-2 space-y-1 bg-[#090C12]/50">
+            {hours.map(([h, ms]) => (
+              <div key={h} className="flex items-start gap-2 text-[11px] font-mono tabular-nums">
+                <span className="text-slate-500 shrink-0 w-12">{String(h).padStart(2, '0')} 时 · {ms.length} 次</span>
+                <span className="flex flex-wrap gap-1.5">
+                  {ms.map((m, i) => (
+                    <span key={m.id + i} className={m.status === 'failed' ? 'text-rose-300' : 'text-slate-300'}>
+                      {m.signalTime.slice(14, 16)}{m.status === 'failed' ? '!' : ''}
+                    </span>
+                  ))}
+                </span>
+              </div>
+            ))}
+          </div>
         )}
       </div>
     );
   };
 
-  const alertGroup = (day: string) => (
-    <div key={day}>
-      <div className="px-3.5 py-1 text-[10px] font-mono tabular-nums text-slate-400 bg-[#090C12]/80 border-y border-slate-800/80 flex items-center justify-between">
-        <span>{day}</span>
-        <span>{byDay.get(day)!.length} 条</span>
+  const alertGroup = (day: string) => {
+    const groups = new Map<string, DiscordMessage[]>();
+    for (const m of byDay.get(day)!) {
+      const k = groupKey(m);
+      const arr = groups.get(k) ?? [];
+      arr.push(m);
+      groups.set(k, arr);
+    }
+    const keys = [...groups.keys()].sort((a, b) => {
+      const la = groups.get(a)![groups.get(a)!.length - 1].signalTime;
+      const lb = groups.get(b)![groups.get(b)!.length - 1].signalTime;
+      return lb.localeCompare(la);
+    });
+    const msgCount = byDay.get(day)!.length;
+    return (
+      <div key={day}>
+        <div className="px-3.5 py-1 text-[10px] font-mono tabular-nums text-slate-400 bg-[#090C12]/80 border-y border-slate-800/80 flex items-center justify-between">
+          <span>{day}</span>
+          <span>{msgCount} 条 · {keys.length} 组信号</span>
+        </div>
+        <div>
+          {keys.map((k) => renderSignalGroup(k, groups.get(k)!))}
+        </div>
       </div>
-      <div className="divide-y divide-slate-800/60">
-        {byDay
-          .get(day)!
-          .slice()
-          .sort((a, b) => b.signalTime.localeCompare(a.signalTime))
-          .map(renderAlert)}
-      </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="h-screen flex flex-col bg-[#090C12] text-slate-200 font-sans overflow-hidden select-none">
