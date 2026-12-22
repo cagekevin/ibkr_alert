@@ -63,18 +63,10 @@ export interface LogEntry {
 }
 
 /** 周期配置 = Rust signal.rs::PeriodConfig（camelCase 由 serde rename_all 产生） */
-/** 一条规则的条件：tag=indicator，参数按指标不同 */
-export type SignalCondition =
-  | { indicator: 'cd_buy' }
-  | { indicator: 'trend_up'; period: string }
-  | { indicator: 'ema50_near'; ema_n: number; atr_n: number; atr_mult: number }
-  | { indicator: 'macd_cross' };
-
-/** 指标：一条完整判定，内部零件同时命中才算命中 */
+/** 指标：一条完整判定，判定函数在 Rust 内置，前端只收 id/label */
 export interface Indicator {
   id: string;
   label: string;
-  all: SignalCondition[];
 }
 
 export interface IndicatorConfig { indicators: Indicator[]; }

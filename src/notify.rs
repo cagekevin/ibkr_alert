@@ -66,29 +66,17 @@ impl Notifier {
     }
 
     /// 把一条信号格式化成 embed（纯函数，可测）。
-    /// Discord embed 的 title 不支持 markdown，故重点三要素（时间/谁/什么事）放 description
-    /// 用粗体；fields 是辅助证据（行内代码 + emoji）。
+    /// 只留核心信息（标的·周期·事件·次数加粗，时间弱化），不写冗余标签与套话。
+    /// 不用 embed title：Discord 对 title 强制粗体大字，会盖过真正重要的正文。
     pub fn embed(s: &Signal) -> serde_json::Value {
-        // signal_time 形如 "2026-12-21 23:30 北京时间"，标题取 "MM-DD HH:MM" 段。
+        // signal_time 形如 "2026-12-21 23:30 北京时间"，取 "MM-DD HH:MM" 段。
         let short_time = s.signal_time.get(5..16).unwrap_or(&s.signal_time);
-        let (dif, dif_trend) = match (s.dif_prev, s.dif_cur) {
-            (Some(p), Some(c)) => {
-                let trend = if c.abs() < p.abs() { "缩小 · 衰竭确认" } else if c.abs() > p.abs() { "放大" } else { "持平" };
-                (format!("`|{:.2}| → |{:.2}|`", p.abs(), c.abs()), trend.to_string())
-            }
-            _ => ("`--`".into(), "--".into()),
-        };
         json!({
-            "title": format!("🎯 买入信号 · {}", s.ticker),
             "description": format!(
-                "**时间**  {} 北京时间\n**标的**  `{}` · `{}`\n**事件**  **{}**（第 {} 次）",
+                "{}\n**{} · {} · {}（第 {} 次）**",
                 short_time, s.ticker, s.period, s.indicator_label, s.nth,
             ),
             "color": COLOR_ALERT,
-            "fields": [
-                {"name": "DIF", "value": format!("{} · **{}**", dif, dif_trend), "inline": true},
-                {"name": "趋势参照", "value": "高一级 5ATR 高低点抬高", "inline": true},
-            ],
         })
     }
 

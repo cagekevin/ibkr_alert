@@ -8,7 +8,6 @@ pub mod api;
 pub mod bars;
 pub mod cd;
 pub mod ibkr;
-pub mod indicators;
 pub mod notify;
 pub mod pivot;
 pub mod scheduler;
@@ -43,7 +42,7 @@ struct AppConfig {
     fail_alert_n: u32,
     /// 每票提醒配置（唯一真相源 config/alerts.json）。
     alerts: api::Alerts,
-    /// 指标库（唯一真相源 config/signals.json）。
+    /// 指标库（唯一真相源 signal.rs::builtin_indicators）。
     indicators: signal::IndicatorConfig,
 }
 
@@ -877,18 +876,6 @@ async fn scan_group_live(
         let highs: Vec<f64> = mbars.iter().map(|b| b.high).collect();
         let lows: Vec<f64> = mbars.iter().map(|b| b.low).collect();
         let cd = cd::cd_signals(&closes, &highs, &lows).ok_or_else(|| anyhow!("cd length mismatch"))?;
-        // 预计算 EMA 靠近零件（按完整参数去重，同一组参数只算一次）。
-        let mut ema_cache: std::collections::BTreeMap<String, Vec<bool>> = std::collections::BTreeMap::new();
-        for ind in &cfg.indicators.indicators {
-            for c in &ind.all {
-                if let signal::Condition::Ema50Near { ema_n, atr_n, atr_mult } = c {
-                    let key = format!("{ema_n}|{atr_n}|{atr_mult}");
-                    ema_cache.entry(key).or_insert_with(|| {
-                        indicators::ema_near(&closes, &highs, &lows, *ema_n, *atr_n, *atr_mult)
-                    });
-                }
-            }
-        }
         // 本周期挂的指标（组→周期→[指标id]），从指标库按 id 取；分别出信号。
         let selected: Vec<&signal::Indicator> = {
             let ids = signal::enabled_indicator_ids(&cfg.alerts, ticker, &group.id, period);
@@ -901,19 +888,11 @@ async fn scan_group_live(
             if date < cutoff_et { continue; }
             // 该周期挂的每个指标各自判定：分别出信号，同一 bar 上多个指标命中各推一条。
             for ind in &selected {
-                let ema = ind.all.iter().find_map(|c| match c {
-                    signal::Condition::Ema50Near { ema_n, atr_n, atr_mult } =>
-                        ema_cache.get(&format!("{ema_n}|{atr_n}|{atr_mult}")),
-                    _ => None,
-                }).map(|v| v.as_slice()).unwrap_or(&[]);
-                let trend_period = ind.all.iter().find_map(|c| match c {
-                    signal::Condition::TrendUp { period } => Some(period.as_str()),
-                    _ => None,
-                }).unwrap_or("");
-                let trend = trend_cache.get(trend_period)
+                let trend = ind.trend_period.as_deref()
+                    .and_then(|tp| trend_cache.get(tp))
                     .map(|(pivots, dates)| signal::trend_for_signal_date(pivots, dates, date))
                     .unwrap_or(pivot::Trend::Unknown);
-                if !signal::indicator_hit(ind, i, &cd, trend, ema) { continue; }
+                if !(ind.hit)(&cd, i, trend) { continue; }
 
                 let mut sig = signal::Signal {
                     ticker: ticker.into(),

@@ -128,7 +128,7 @@ pub struct Snapshot {
     pub alerts: Alerts,
     /// 当前标的清单（watchlist.txt），前端据此增删股票。
     pub watchlist: Vec<String>,
-    /// 当前信号规则（signals.json），前端据此显示规则。
+    /// 内置指标清单（只含 id/label，前端据此显示可选项）。
     pub indicators: crate::signal::IndicatorConfig,
 }
 

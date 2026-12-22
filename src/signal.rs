@@ -131,72 +131,61 @@ pub fn trend_for_signal_date(
 }
 
 // ---------- 内置指标：一条指标 = 一条完整判定，代码固定，用户只能选/删 ----------
-// 新增指标的唯一入口：在下面的 BUILTIN_INDICATORS 加一条，并在 src/cd.rs / pivot.rs /
-// indicators.rs 实现纯函数零件（若需要新零件再加 Condition 变体与 indicator_hit 分支）。
-// 详见 docs/HOW-TO-ADD-INDICATOR.md。
+// 加/删指标的唯一入口：在下面的 builtin_indicators() 加/删一条。判定函数随指标自带，
+// 不存在「零件枚举 + 调用方分支」的第二处。详见 docs/HOW-TO-ADD-INDICATOR.md。
 
-/// 指标内部零件（不对外暴露，用户只看到「指标」）。参数只放数值（零正则、结构优先）。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "indicator", rename_all = "snake_case")]
-pub enum Condition {
-    /// CD buy 当根命中（本周期，evaluator 在当前成员 bar 上算）。
-    CdBuy,
-    /// 指定周期的趋势在（如 "daily"/"weekly"）。周期写在配置里，是拉数的唯一来源。
-    TrendUp { period: String },
-    /// 价格靠近 EMA：|close − EMA(n)| ≤ atr_mult × ATR(atr_n)。参数全在配置里。
-    Ema50Near { ema_n: usize, atr_n: usize, atr_mult: f64 },
-    /// MACD 金叉：DIF（CdFrame.d）上穿 DEA（CdFrame.a），当根命中。
-    MacdCross,
-}
-
-/// 一条指标：所有内部零件同时命中才算命中。用户看到的就是这一条。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// 一条指标：id + 展示名 + 自带判定函数。用户看到的就是这一条。
+#[derive(Debug, Clone, Serialize)]
 pub struct Indicator {
     pub id: String,
-    /// 展示文案（推送标题/前端），如「日线趋势 + CD 买入」。
+    /// 展示文案（推送标题/前端）。
     pub label: String,
-    pub all: Vec<Condition>,
+    /// 该指标参照的趋势周期（拉数的唯一来源）；None = 不依赖趋势。
+    #[serde(skip_serializing)]
+    pub trend_period: Option<String>,
+    /// 判定：当前周期的 cd 序列、本根下标、趋势 → 本根是否命中。
+    #[serde(skip_serializing)]
+    pub hit: fn(&[CdFrame], usize, Trend) -> bool,
 }
 
-/// 内置指标库（代码固定，非文件配置）。新增指标见 docs/HOW-TO-ADD-INDICATOR.md。
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// 内置指标库（代码固定，非文件配置）。前端只收 id/label，其余不序列化。
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct IndicatorConfig {
     pub indicators: Vec<Indicator>,
 }
 
-/// 系统内置指标清单：唯一真相源。参数固定，用户只能选/删、不能改或新建。
+/// 系统内置指标清单：唯一真相源。加/删指标只改这里，判定函数写在同条上。
 pub fn builtin_indicators() -> IndicatorConfig {
     IndicatorConfig {
         indicators: vec![
             Indicator {
                 id: "cd_buy".into(), label: "CD 买入".into(),
-                all: vec![Condition::CdBuy],
+                trend_period: None,
+                hit: |cd, i, _| cd.get(i).is_some_and(|f| f.buy),
             },
             Indicator {
                 id: "macd_cross".into(), label: "MACD 金叉".into(),
-                all: vec![Condition::MacdCross],
+                trend_period: None,
+                hit: |cd, i, _| i > 0
+                    && cd.get(i - 1).is_some_and(|p| p.d < p.a)
+                    && cd.get(i).is_some_and(|c| c.d >= c.a),
             },
             Indicator {
                 id: "trend_up_daily".into(), label: "日线趋势在".into(),
-                all: vec![Condition::TrendUp { period: "daily".into() }],
-            },
-            Indicator {
-                id: "ema50_near".into(), label: "EMA50 靠近".into(),
-                all: vec![Condition::Ema50Near { ema_n: 50, atr_n: 14, atr_mult: 1.0 }],
+                trend_period: Some("daily".into()),
+                hit: |_, _, trend| trend == Trend::Up,
             },
         ],
     }
 }
 
-/// 所有指标里 `TrendUp{period}` 指定的趋势周期（去重，拉数的唯一来源）。
+/// 所有指标引用的趋势周期（去重，拉数的唯一来源）。
 pub fn trend_periods(cfg: &IndicatorConfig) -> Vec<String> {
     let mut out = Vec::new();
     for ind in &cfg.indicators {
-        for c in &ind.all {
-            if let Condition::TrendUp { period } = c {
-                if !out.contains(period) {
-                    out.push(period.clone());
-                }
+        if let Some(tp) = &ind.trend_period {
+            if !out.contains(tp) {
+                out.push(tp.clone());
             }
         }
     }
@@ -261,20 +250,6 @@ pub fn needed_pairs(
         }
     }
     out
-}
-
-/// 评估一条指标在某一根 bar 上是否命中。所有零件结果由调用方预计算好传进来（纯函数）。
-/// `trend` 是 TrendUp{period} 指定周期的趋势（调用方已按该周期对齐并算好）。
-/// `ema_near[i]` 是预计算好的 EMA 靠近命中序列。
-pub fn indicator_hit(ind: &Indicator, i: usize, cd: &[CdFrame], trend: Trend, ema_near: &[bool]) -> bool {
-    ind.all.iter().all(|c| match c {
-        Condition::CdBuy => cd.get(i).map(|f| f.buy).unwrap_or(false),
-        Condition::TrendUp { .. } => trend == Trend::Up,
-        Condition::Ema50Near { .. } => ema_near.get(i).copied().unwrap_or(false),
-        Condition::MacdCross => i > 0
-            && cd.get(i - 1).is_some_and(|p| p.d < p.a)
-            && cd.get(i).is_some_and(|c| c.d >= c.a),
-    })
 }
 
 /// 一条命中信号（推送的最小输入）。
@@ -377,7 +352,7 @@ mod tests {
         let indicators = IndicatorConfig {
             indicators: vec![Indicator {
                 id: "r".into(), label: "r".into(),
-                all: vec![Condition::TrendUp { period: "daily".into() }, Condition::CdBuy],
+                trend_period: Some("daily".into()), hit: |_, _, _| false,
             }],
         };
         let mut alerts = crate::api::Alerts::new();
@@ -410,7 +385,7 @@ mod tests {
         let indicators = IndicatorConfig {
             indicators: vec![Indicator {
                 id: "r".into(), label: "r".into(),
-                all: vec![Condition::TrendUp { period: "daily".into() }, Condition::CdBuy],
+                trend_period: Some("daily".into()), hit: |_, _, _| false,
             }],
         };
         let mut alerts = crate::api::Alerts::new();
@@ -431,15 +406,13 @@ mod tests {
     #[test]
     fn macd_cross_hit_on_dif_crossing_dea() {
         use crate::cd::CdFrame;
-        let ind = Indicator {
-            id: "macd".into(), label: "MACD 金叉".into(),
-            all: vec![Condition::MacdCross],
-        };
+        let ind = builtin_indicators().indicators.into_iter()
+            .find(|i| i.id == "macd_cross").unwrap();
         let cd = vec![
             CdFrame { d: 1.0, a: 2.0, ..Default::default() }, // 前根 DIF<DEA
             CdFrame { d: 2.5, a: 2.0, ..Default::default() }, // 当根 DIF≥DEA → 金叉
         ];
-        assert!(indicator_hit(&ind, 1, &cd, Trend::Unknown, &[]));
-        assert!(!indicator_hit(&ind, 0, &cd, Trend::Unknown, &[])); // 首根无前根
+        assert!((ind.hit)(&cd, 1, Trend::Unknown));
+        assert!(!(ind.hit)(&cd, 0, Trend::Unknown)); // 首根无前根
     }
 }
