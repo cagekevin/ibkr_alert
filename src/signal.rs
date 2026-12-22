@@ -207,6 +207,74 @@ impl RuleConfig {
     }
 }
 
+/// 所有规则里 `TrendUp{period}` 指定的趋势周期（去重，拉数的唯一来源）。
+pub fn trend_periods(rules: &RuleConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    for rule in &rules.rules {
+        for c in &rule.all {
+            if let Condition::TrendUp { period } = c {
+                if !out.contains(period) {
+                    out.push(period.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 该 ticker 在该组勾选且两级开关都开的 member 周期（需求层与判定层共用唯一判据）。
+pub fn active_periods_for(
+    pcfg: &PeriodConfig,
+    alerts: &crate::api::Alerts,
+    ticker: &str,
+    group: &Group,
+) -> Vec<String> {
+    if !pcfg.group_active(group) {
+        return Vec::new();
+    }
+    let enabled = alerts
+        .get(ticker)
+        .and_then(|gs| gs.get(group.id.as_str()))
+        .cloned()
+        .unwrap_or_default();
+    group.members.iter()
+        .filter(|m| m.enabled && enabled.iter().any(|p| p == &m.period))
+        .map(|m| m.period.clone())
+        .collect()
+}
+
+/// 本轮需要拉数的 (ticker, period) 去重集合。
+/// 只含「到点组 + 该 ticker 在该组有 active member」的 active ∪ trend 周期；
+/// 不笛卡尔积、不给未勾选的票多拉 trend 周期。
+pub fn needed_pairs(
+    pcfg: &PeriodConfig,
+    rules: &RuleConfig,
+    alerts: &crate::api::Alerts,
+    tickers: &[String],
+    fired_groups: &[String],
+) -> Vec<(String, String)> {
+    let trends = trend_periods(rules);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for ticker in tickers {
+        for g in &pcfg.groups {
+            if !fired_groups.contains(&g.id) || !pcfg.group_active(g) {
+                continue;
+            }
+            let active = active_periods_for(pcfg, alerts, ticker, g);
+            if active.is_empty() {
+                continue; // 与现状 scan_group_live 入口一致：整组跳过，不拉 trend
+            }
+            for p in active.iter().chain(trends.iter()) {
+                let pair = (ticker.clone(), p.clone());
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 评估一条规则在某一根 bar 上是否命中。所有指标结果由调用方预计算好传进来（纯函数）。
 /// `trend` 是规则里 TrendUp{period} 指定周期的趋势（调用方已按该周期对齐并算好）。
 /// `ema_near[i]` 是预计算好的 EMA 靠近命中序列。
@@ -296,5 +364,63 @@ mod tests {
         assert_eq!(trend_for_signal_date(&pivots, &dates, d(2026, 12, 20)), Trend::Unknown);
         assert_eq!(trend_for_signal_date(&pivots, &dates, d(2026, 12, 21)), Trend::Up);
         assert_eq!(trend_for_signal_date(&pivots, &dates, d(2026, 12, 17)), Trend::Unknown);
+    }
+
+    #[test]
+    fn needed_pairs_dedup_and_excludes_unticked_tickers() {
+        let pcfg = PeriodConfig {
+            groups: vec![
+                Group {
+                    id: "daily".into(), enabled: true,
+                    members: vec![
+                        Member { period: "30m".into(), enabled: true },
+                        Member { period: "daily".into(), enabled: true }, // 兼 trend 与 member
+                    ],
+                },
+                Group {
+                    id: "weekly".into(), enabled: true,
+                    members: vec![Member { period: "daily".into(), enabled: true }], // 与 daily 组共用 trend
+                },
+            ],
+        };
+        let rules = RuleConfig {
+            rules: vec![Rule {
+                id: "r".into(), label: "r".into(),
+                all: vec![Condition::TrendUp { period: "daily".into() }, Condition::CdBuy],
+            }],
+        };
+        let mut alerts = crate::api::Alerts::new();
+        alerts.insert("QQQ".into(), std::collections::BTreeMap::from([
+            ("daily".into(), vec!["30m".into(), "daily".into()]),
+            ("weekly".into(), vec!["daily".into()]),
+        ]));
+        let tickers = vec!["QQQ".into(), "AAPL".into()]; // AAPL 未勾选
+        let fired = vec!["daily".into(), "weekly".into()];
+        let pairs = needed_pairs(&pcfg, &rules, &alerts, &tickers, &fired);
+        assert_eq!(pairs, vec![
+            ("QQQ".into(), "30m".into()),
+            ("QQQ".into(), "daily".into()),
+        ]);
+        // trend 周期只对有 active member 的 ticker 拉，AAPL 不出现
+        assert!(!pairs.iter().any(|(t, _)| t == "AAPL"));
+    }
+
+    #[test]
+    fn needed_pairs_skips_group_with_no_active_member() {
+        let pcfg = cfg(); // daily 组 30m 开，weekly 组整组关
+        let rules = RuleConfig {
+            rules: vec![Rule {
+                id: "r".into(), label: "r".into(),
+                all: vec![Condition::TrendUp { period: "daily".into() }, Condition::CdBuy],
+            }],
+        };
+        let mut alerts = crate::api::Alerts::new();
+        alerts.insert("QQQ".into(), std::collections::BTreeMap::from([
+            ("daily".into(), vec!["30m".into()]),
+        ]));
+        let pairs = needed_pairs(&pcfg, &rules, &alerts, &["QQQ".into()], &["daily".into()]);
+        assert_eq!(pairs, vec![("QQQ".into(), "30m".into()), ("QQQ".into(), "daily".into())]);
+        // 空组 fired 不产出任何 key（不拉 trend）
+        assert!(needed_pairs(&pcfg, &rules, &alerts, &["QQQ".into()], &["weekly".into()]).is_empty());
     }
 }

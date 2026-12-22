@@ -289,8 +289,6 @@ pub async fn run_resident(
     let notifier = Notifier::with_threshold(&cfg.discord_token, &cfg.discord_channel, cfg.fail_alert_n);
     let notice_rx = scheduler::spawn_notice_pump(notices);
     let mut sched = scheduler::Scheduler::new(
-        pcfg.clone(),
-        std::path::PathBuf::from(config_path),
         notice_rx,
         shared.clone(),
         cfg.session_mode == ibkr::SessionMode::FullSession,
@@ -335,45 +333,37 @@ pub async fn run_resident(
                 _ => {}
             }
         }
-        match sched.tick().await {
+        // periods.json 一轮只读一次，与 alerts/rules/tickers/session_mode 一起在 tick 前冻结；
+        // 触发（sched.tick）与物化/判定（run_scan）共用这一份快照。
+        let pcfg = signal::PeriodConfig::load(std::path::Path::new(config_path))
+            .unwrap_or_else(|e| {
+                warn!("reload periods.json failed: {e} (keeping previous snapshot)");
+                pcfg.clone()
+            });
+        match sched.tick(&pcfg).await {
             scheduler::Tick::Shutdown => {
                 info!("shutdown signal received, stopping resident loop");
                 break;
             }
             scheduler::Tick::Idle => continue,
             scheduler::Tick::Scan { groups } => {
-                let pcfg = signal::PeriodConfig::load(std::path::Path::new(config_path))
-                    .unwrap_or_else(|_| pcfg.clone());
-                for gid in &groups {
-                    let group = match pcfg.groups.iter().find(|g| &g.id == gid) {
-                        Some(g) => g,
-                        None => continue,
-                    };
-                    for ticker in &tickers {
-                        if let Err(e) = scan_group_live(
-                            ticker, group, &client, &cfg, &mut st, &notifier, push, mark, &shared,
-                        ).await {
-                            warn!(ticker, group = gid.as_str(), "{}", e);
-                        }
-                    }
-                }
-                persist_state(&cfg, &st, mark)?;
+                let mut ctx = ScanCtx {
+                    pcfg: &pcfg, tickers: &tickers, client: &client, cfg: &cfg,
+                    st: &mut st, notifier: &notifier, push, mark, shared: &shared,
+                };
+                run_scan(&groups, &mut ctx).await?;
             }
             scheduler::Tick::Reconnect => {
-                let pcfg = signal::PeriodConfig::load(std::path::Path::new(config_path))
-                    .unwrap_or_else(|_| pcfg.clone());
+                let groups: Vec<String> = pcfg.groups.iter()
+                    .filter(|g| pcfg.group_active(g))
+                    .map(|g| g.id.clone())
+                    .collect();
                 info!("backfill: rescanning all active groups (dedup via state)");
-                for ticker in &tickers {
-                    for group in &pcfg.groups {
-                        if !pcfg.group_active(group) { continue; }
-                        if let Err(e) = scan_group_live(
-                            ticker, group, &client, &cfg, &mut st, &notifier, push, mark, &shared,
-                        ).await {
-                            warn!(ticker, group = group.id.as_str(), "backfill: {}", e);
-                        }
-                    }
-                }
-                persist_state(&cfg, &st, mark)?;
+                let mut ctx = ScanCtx {
+                    pcfg: &pcfg, tickers: &tickers, client: &client, cfg: &cfg,
+                    st: &mut st, notifier: &notifier, push, mark, shared: &shared,
+                };
+                run_scan(&groups, &mut ctx).await?;
             }
         }
         {
@@ -577,6 +567,32 @@ mod config_tests {
         assert!(fslock_guard::Guard::acquire(&path).is_err());
         std::fs::remove_file(&path).unwrap();
     }
+
+    #[test]
+    fn bars_table_from_rows_dedups_and_stores_two_states() {
+        use ibkr::SessionMode;
+        let row = |t: &str, p: &str, v: BarsValue| (t.into(), p.into(), v);
+        // 走真实装配路径：重复 key 覆盖不新增；Ready / Failed 二态都进表
+        let t = BarsTable::from_rows(SessionMode::RegularOnly, vec![
+            row("QQQ", "30m", BarsValue::Ready(vec![])),
+            row("QQQ", "30m", BarsValue::Failed),
+            row("QQQ", "1h", BarsValue::Ready(vec![])),
+        ]);
+        assert_eq!(t.entries.len(), 2);
+        assert_eq!(t.get("QQQ", "30m", SessionMode::RegularOnly), Some(&BarsValue::Failed));
+        assert_eq!(t.get("QQQ", "1h", SessionMode::RegularOnly), Some(&BarsValue::Ready(vec![])));
+        // 换票 / 换周期 → miss
+        assert_eq!(t.get("AAPL", "30m", SessionMode::RegularOnly), None);
+        assert_eq!(t.get("QQQ", "5m", SessionMode::RegularOnly), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "BarsTable 跨档读取")]
+    fn bars_table_rejects_cross_session_read() {
+        use ibkr::SessionMode;
+        let t = BarsTable::from_rows(SessionMode::RegularOnly, vec![]);
+        let _ = t.get("QQQ", "30m", SessionMode::FullSession);
+    }
 }
 
 /// 持久化 state：dry-run 不写（避免污染去重），baseline/正常写。原子写在 state.rs。
@@ -710,55 +726,135 @@ async fn fetch_live_bars(
     Ok(ready)
 }
 
-/// live 组扫描：按规则里 TrendUp{period} 指定的周期拉趋势 + 算 pivot（每个周期只拉一次）；
-/// 组内每个勾选的成员拉本周期 bar、算 CD、按规则判定。拉哪些周期全由配置推导，代码无硬编码。
+/// 一次扫描内 (ticker, period) → Bars 的唯一产出点；绑定本轮 session_mode，不跨 tick。
+/// session 存表级一份（一轮内全局冻结，所有 key 共用），get 显式校验档位，
+/// 跨档读取直接 panic（诚实可见，不静默 miss、不跨档串味）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BarsKey {
+    ticker: String,
+    period: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum BarsValue {
+    Ready(Vec<Bar>),
+    Failed,
+}
+
+#[derive(Debug)]
+struct BarsTable {
+    session: ibkr::SessionMode,
+    entries: std::collections::HashMap<BarsKey, BarsValue>,
+}
+
+impl BarsTable {
+    fn get(&self, ticker: &str, period: &str, session: ibkr::SessionMode) -> Option<&BarsValue> {
+        assert_eq!(self.session, session, "BarsTable 跨档读取（表绑定 {:?}，请求 {:?}）", self.session, session);
+        self.entries.get(&BarsKey { ticker: ticker.into(), period: period.into() })
+    }
+
+    /// 纯组装：把 (ticker, period, BarsValue) 列表物化成唯一表，重复 key 覆盖不新增。
+    /// 与 materialize 共用这一条装配路径，可被单测直接覆盖。
+    fn from_rows(session: ibkr::SessionMode, rows: Vec<(String, String, BarsValue)>) -> Self {
+        let mut entries = std::collections::HashMap::new();
+        for (ticker, period, value) in rows {
+            entries.insert(BarsKey { ticker, period }, value);
+        }
+        Self { session, entries }
+    }
+
+    /// 按 needed_pairs 逐 (ticker, period) 拉一次，物化本轮唯一 Bars 表。
+    async fn materialize(
+        pairs: &[(String, String)],
+        client: &ibapi::Client,
+        cfg: &AppConfig,
+        shared: &api::SharedSnapshot,
+    ) -> Self {
+        let mut rows = Vec::with_capacity(pairs.len());
+        for (ticker, period) in pairs {
+            let value = match fetch_live_bars(ticker, period, client, cfg, shared).await {
+                Ok(v) => BarsValue::Ready(v),
+                Err(e) => {
+                    warn!(ticker, period, "bars fetch failed: {e}");
+                    BarsValue::Failed
+                }
+            };
+            rows.push((ticker.clone(), period.clone(), value));
+        }
+        Self::from_rows(cfg.session_mode, rows)
+    }
+}
+
+/// 一次扫描的共享上下文：一轮内冻结的配置、连接、状态与开关。
+/// 收口 run_scan / scan_group_live 的长参数列表，避免顺序传错。
+struct ScanCtx<'a> {
+    pcfg: &'a signal::PeriodConfig,
+    tickers: &'a [String],
+    client: &'a ibapi::Client,
+    cfg: &'a AppConfig,
+    st: &'a mut state::State,
+    notifier: &'a Notifier,
+    push: bool,
+    mark: bool,
+    shared: &'a api::SharedSnapshot,
+}
+
+/// 一次扫描：物化唯一 Bars 表 → 逐组逐票判定 → 持久化 state。
+/// Scan 与 Reconnect 统一入口，只差 fired_groups（到点组 vs 全部 active 组）。
+async fn run_scan(fired_groups: &[String], ctx: &mut ScanCtx<'_>) -> Result<()> {
+    let pairs = signal::needed_pairs(
+        ctx.pcfg, &ctx.cfg.rules, &ctx.cfg.alerts, ctx.tickers, fired_groups,
+    );
+    let bars = BarsTable::materialize(&pairs, ctx.client, ctx.cfg, ctx.shared).await;
+    for gid in fired_groups {
+        let group = match ctx.pcfg.groups.iter().find(|g| &g.id == gid) {
+            Some(g) => g,
+            None => continue,
+        };
+        for ticker in ctx.tickers {
+            if let Err(e) = scan_group_live(ticker, group, &bars, ctx).await {
+                warn!(ticker, group = gid.as_str(), "{}", e);
+            }
+        }
+    }
+    persist_state(ctx.cfg, ctx.st, ctx.mark)
+}
+
+/// live 组扫描：纯消费本轮 Bars 表，按规则算公式 → 判定 → 去重推送。
+/// 拉数只在 BarsTable::materialize 发生，这里不再调 fetch_live_bars。
 async fn scan_group_live(
     ticker: &str,
     group: &signal::Group,
-    client: &ibapi::Client,
-    cfg: &AppConfig,
-    st: &mut state::State,
-    notifier: &Notifier,
-    push: bool,
-    mark: bool,
-    shared: &Arc<std::sync::RwLock<api::Snapshot>>,
+    bars: &BarsTable,
+    ctx: &mut ScanCtx<'_>,
 ) -> Result<usize> {
-    let enabled = cfg.alerts.get(ticker)
-        .and_then(|g| g.get(group.id.as_str()))
-        .cloned()
-        .unwrap_or_default();
-    // 只对本票在这组勾选了提醒的成员拉数：没选的周期连历史都不请求（省请求 + 不产生无用数据）。
-    let active: Vec<&signal::Member> = group.members.iter()
-        .filter(|m| m.enabled && enabled.iter().any(|p| p == &m.period))
-        .collect();
+    let pcfg = ctx.pcfg;
+    let cfg = ctx.cfg;
+    let shared = ctx.shared;
+    let notifier = ctx.notifier;
+    let (push, mark) = (ctx.push, ctx.mark);
+    let st = &mut *ctx.st;
+    // 只对本票在这组勾选了提醒的成员判定：与需求层共用 active_periods_for 唯一判据。
+    let active = signal::active_periods_for(pcfg, &cfg.alerts, ticker, group);
     if active.is_empty() {
-        // 本票在这组一个周期都没勾 → 整组跳过，不拉任何数据。
         for m in &group.members {
             clear_bar_status(shared, ticker, &m.period);
         }
         return Ok(0);
     }
 
-    // 1) 趋势周期从规则里收集（TrendUp{period} 是唯一来源），每个周期只拉一次 + 算一次 pivot。
-    let mut trend_periods: Vec<String> = Vec::new();
-    for rule in &cfg.rules.rules {
-        for c in &rule.all {
-            if let signal::Condition::TrendUp { period } = c {
-                if !trend_periods.contains(period) { trend_periods.push(period.clone()); }
-            }
-        }
-    }
-    // 结构：period → (pivots, trend_dates)；缺失（拉不到/预热不足）用空 → 趋势 Unknown，不猜。
+    // 1) 趋势周期从规则里收集（TrendUp{period} 唯一来源），从 Bars 表取数算 pivot。
+    // 结构：period → (pivots, trend_dates)；拉取失败/预热不足用空 → 趋势 Unknown，不猜。
     let mut trend_cache: std::collections::BTreeMap<String, (Vec<pivot::Pivot>, Vec<NaiveDate>)> =
         std::collections::BTreeMap::new();
-    for tp in &trend_periods {
-        let bars = fetch_live_bars(ticker, tp, client, cfg, shared).await?;
-        let tc: Vec<f64> = bars.iter().map(|b| b.close).collect();
-        let th: Vec<f64> = bars.iter().map(|b| b.high).collect();
-        let tl: Vec<f64> = bars.iter().map(|b| b.low).collect();
+    for tp in &signal::trend_periods(&cfg.rules) {
+        let Some(BarsValue::Ready(tbars)) = bars.get(ticker, tp, cfg.session_mode) else { continue };
+        let tc: Vec<f64> = tbars.iter().map(|b| b.close).collect();
+        let th: Vec<f64> = tbars.iter().map(|b| b.high).collect();
+        let tl: Vec<f64> = tbars.iter().map(|b| b.low).collect();
         let pivots = pivot::swing_pivots(&th, &tl, &tc, 14, 5).unwrap_or_default();
-        let dates: Vec<NaiveDate> = bars.iter().map(|b| bars::et_date(b.ts_utc, New_York)).collect();
-        info!(ticker, group = group.id.as_str(), trend_period = tp.as_str(), trend_n = bars.len(), "trend loaded");
+        let dates: Vec<NaiveDate> = tbars.iter().map(|b| bars::et_date(b.ts_utc, New_York)).collect();
+        info!(ticker, group = group.id.as_str(), trend_period = tp.as_str(), trend_n = tbars.len(), "trend loaded");
         trend_cache.insert(tp.clone(), (pivots, dates));
     }
 
@@ -768,22 +864,22 @@ async fn scan_group_live(
 
     // 清掉本组没勾选的周期的旧进度（避免界面显示过期根数）。
     for m in &group.members {
-        if !enabled.iter().any(|p| p == &m.period) { clear_bar_status(shared, ticker, &m.period); }
+        if !active.contains(&m.period) { clear_bar_status(shared, ticker, &m.period); }
     }
 
     let mut total = 0;
-    for member in active {
-        let period = member.period.as_str();
-        let bars = fetch_live_bars(ticker, period, client, cfg, shared).await?;
-        if bars.len() < 30 {
-            warn!(ticker, period, n = bars.len(), "warmup insufficient, skip");
+    for period in &active {
+        let period = period.as_str();
+        let Some(BarsValue::Ready(mbars)) = bars.get(ticker, period, cfg.session_mode) else { continue };
+        if mbars.len() < 30 {
+            warn!(ticker, period, n = mbars.len(), "warmup insufficient, skip");
             continue;
         }
-        info!(ticker, period, n = bars.len(), "bars loaded");
+        info!(ticker, period, n = mbars.len(), "bars loaded");
 
-        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
-        let highs: Vec<f64> = bars.iter().map(|b| b.high).collect();
-        let lows: Vec<f64> = bars.iter().map(|b| b.low).collect();
+        let closes: Vec<f64> = mbars.iter().map(|b| b.close).collect();
+        let highs: Vec<f64> = mbars.iter().map(|b| b.high).collect();
+        let lows: Vec<f64> = mbars.iter().map(|b| b.low).collect();
         let cd = cd::cd_signals(&closes, &highs, &lows).ok_or_else(|| anyhow!("cd length mismatch"))?;
         // 预计算规则用到的 EMA 靠近指标（按完整参数去重，同一组参数只算一次）。
         let mut ema_cache: std::collections::BTreeMap<String, Vec<bool>> = std::collections::BTreeMap::new();
@@ -798,7 +894,7 @@ async fn scan_group_live(
             }
         }
 
-        for (i, bar) in bars.iter().enumerate() {
+        for (i, bar) in mbars.iter().enumerate() {
             let date = bars::et_date(bar.ts_utc, New_York);
             // 过期信号（早于前一天）不推；该票没开这个周期也不推。
             if date < cutoff_et { continue; }

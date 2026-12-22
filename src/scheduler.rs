@@ -57,12 +57,9 @@ pub enum Tick {
     Shutdown,
 }
 
-/// 常驻调度器。持有周期配置与「每周期上次触发桶」，避免同一桶重复触发。
+/// 常驻调度器。纯触发判定，不碰配置文件；持有「每周期上次触发桶」避免同一桶重复触发。
+/// 每轮配置快照由主循环顶部加载并传入，触发与物化/判定共用同一份（一轮一读）。
 pub struct Scheduler {
-    /// 启动时的配置快照（文件读失败时兜底，不静默用空）。
-    pcfg: PeriodConfig,
-    /// 配置文件路径：每轮 tick 重载，前端改配置即时生效（文件是唯一真相源）。
-    config_path: std::path::PathBuf,
     /// key = "{group_id}|{period}"，value = 上次触发的 ET 桶起点。
     last_fired: std::collections::HashMap<String, NaiveDateTime>,
     rx: mpsc::Receiver<NoticeEvent>,
@@ -72,13 +69,11 @@ pub struct Scheduler {
 
 impl Scheduler {
     pub fn new(
-        pcfg: PeriodConfig,
-        config_path: std::path::PathBuf,
         rx: mpsc::Receiver<NoticeEvent>,
         shared: crate::api::SharedSnapshot,
         full_session: bool,
     ) -> Self {
-        Self { pcfg, config_path, last_fired: std::collections::HashMap::new(), rx, shared, full_session }
+        Self { last_fired: std::collections::HashMap::new(), rx, shared, full_session }
     }
 
     /// 档位热切换：更新夜盘时段是否纳入触发窗口。
@@ -87,37 +82,33 @@ impl Scheduler {
     }
 
     /// 等待下一个事件：定时 tick / notice 回补 / Ctrl-C，三选一。
-    pub async fn tick(&mut self) -> Tick {
+    pub async fn tick(&mut self, pcfg: &PeriodConfig) -> Tick {
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_secs(TICK_SECS)) => {
-                self.on_timer()
+                self.on_timer(pcfg)
             }
             Some(ev) = self.rx.recv() => self.on_notice(ev),
             _ = tokio::signal::ctrl_c() => Tick::Shutdown,
         }
     }
 
-    fn on_timer(&mut self) -> Tick {
+    fn on_timer(&mut self, pcfg: &PeriodConfig) -> Tick {
         let now_et = Utc::now().with_timezone(&New_York);
         if !in_scan_window(&now_et, self.full_session) {
             return Tick::Idle;
         }
-        // 每轮重载配置：前端改两级开关即时生效，不用重启（文件唯一真相源）。
-        let pcfg = crate::signal::PeriodConfig::load(&self.config_path).unwrap_or_else(|e| {
-            warn!("reload periods config failed: {e} (using startup snapshot)");
-            self.pcfg.clone()
-        });
         // 触发条件 = 组开 + 成员开 + 至少一个票在这个组勾了这个周期（与 scan_group_live 一致）。
         let alerts = self.shared.read().unwrap().alerts.clone();
+        let tickers: Vec<String> = alerts.keys().cloned().collect();
         let mut groups: Vec<String> = Vec::new();
         for g in &pcfg.groups {
-            if !self.pcfg.group_active(g) {
+            if !pcfg.group_active(g) {
                 continue;
             }
             for m in &g.members {
                 if !m.enabled { continue; }
-                let any_ticker = alerts.values().any(|gs| {
-                    gs.get(g.id.as_str()).map(|ps| ps.contains(&m.period)).unwrap_or(false)
+                let any_ticker = tickers.iter().any(|t| {
+                    crate::signal::active_periods_for(&pcfg, &alerts, t, g).contains(&m.period)
                 });
                 if !any_ticker { continue; } // 没有任何票勾这个组+周期 → 不触发
                 let mins = crate::ibkr::period_minutes(&m.period).unwrap_or(60);
