@@ -8,7 +8,7 @@
 //! - 归桶统一用交易所时区 ET（America/New_York，有夏令时）的整分，转换只在本文件发生。
 //! - 缺口保留空洞不压缩；指标遇缺口 → `Unknown`，不填 0。
 
-use chrono::{NaiveDate, TimeZone, Timelike};
+use chrono::{NaiveDate, Timelike};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use time::OffsetDateTime;
@@ -208,6 +208,31 @@ pub fn drop_incomplete_last(
         bars[..bars.len() - 1].to_vec()
     } else {
         bars.to_vec()
+    }
+}
+
+/// 昨夜隔夜窗口（UTC）：ET 昨天 20:00 → 今天 03:50。档3 显式 between 用（N48b）。
+/// 用当前 UTC 时刻取 ET 日期；ET 20:00 归次日交易日，但窗口边界按自然时刻算。
+pub fn overnight_window_utc(now_utc: DateTime<Utc>) -> (OffsetDateTime, OffsetDateTime) {
+    use chrono::{Datelike, TimeZone};
+    use chrono_tz::America::New_York;
+    let et_today = now_utc.with_timezone(&New_York).date_naive();
+    let to_utc = |date: NaiveDate, h: u32, m: u32| -> OffsetDateTime {
+        let dt = New_York.with_ymd_and_hms(date.year(), date.month(), date.day(), h, m, 0).earliest()
+            .expect("valid ET overnight boundary");
+        OffsetDateTime::from_unix_timestamp(dt.timestamp()).expect("valid unix ts")
+    };
+    (to_utc(et_today - chrono::Duration::days(1), 20, 0), to_utc(et_today, 3, 50))
+}
+
+/// 合并隔夜 bar 到已拉序列：按 ts_utc 去重（默认窗口段优先），不做填充/压缩。
+pub fn merge_bars(dst: &mut Vec<Bar>, src: Vec<Bar>) {
+    let seen: std::collections::HashSet<i64> = dst.iter().map(|b| b.ts_utc.unix_timestamp()).collect();
+    for b in src {
+        if seen.contains(&b.ts_utc.unix_timestamp()) {
+            continue;
+        }
+        dst.push(b);
     }
 }
 

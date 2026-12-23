@@ -184,7 +184,8 @@ cargo run --example diagnose -- QQQ 5m 30       # 指定票 / 周期 / 根数
 | 去重键与 state | `src/state.rs` |
 | 前端数据形状 `Snapshot` + 展示接口 | `src/api.rs`（前端 `web/src/types.ts` 只镜像，不改字段） |
 | 数据口径三档 `SessionMode` | `src/ibkr.rs`（拉数层唯一 owner；时段过滤归 `src/bars.rs`） |
-| 配置（`.env` / `watchlist.txt` / `alerts.json` / `periods.json` / `overnight_disabled.txt`） | `config/`（目录）；运行时热更唯一 owner `src/config.rs`：`HotConfig` 一份快照、一次读取、`apply_hot` 一处应用，5 项全收口 |
+| 配置（`.env` / `watchlist.txt` / `alerts.json` / `periods.json` / `overnight_disabled.txt`） | `config/`（目录）；唯一 owner `src/config.rs`：启动固定 `AppConfig` + 热更 `HotConfig` 一份快照、一次读取、`apply_hot` 一处应用，5 项全收口 |
+| 一轮扫描编排（拉数 / Bars 表 / 分组判定 / 去重回写 / 展示组装） | `src/scan.rs`（`lib.rs::run_resident` 只管热更与调度，对外只露 `run_scan` / `ScanOutcome` / `rebuild_messages_from_state`） |
 | 事实底座 | `docs/ibkr-kb/` |
 | 产品需求 / 范围 / 验收 | `docs/PRD.md` |
 

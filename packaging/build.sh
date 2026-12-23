@@ -13,7 +13,7 @@ npm ci --prefix "$root/web"
 (cd "$root/src-tauri" && "$root/web/node_modules/.bin/tauri" build)
 
 # 3. 放到 exe/（与 Windows 产物同目录）。先清旧的，避免残留。
-bundle="$root/src-tauri/target/release/bundle/macos/IBKR Alert.app"
+bundle="$root/target/release/bundle/macos/IBKR Alert.app"
 dest="$root/exe/IBKR Alert.app"
 mkdir -p "$root/exe"
 rm -rf "$dest"

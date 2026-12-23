@@ -13,5 +13,5 @@ try {
 }
 
 New-Item -ItemType Directory -Force -Path "$root\exe" | Out-Null
-Copy-Item -Force "$root\src-tauri\target\release\ibkr-alert-app.exe" "$root\exe\ibkr-alert-app.exe"
+Copy-Item -Force "$root\target\release\ibkr-alert-app.exe" "$root\exe\ibkr-alert-app.exe"
 Write-Host "binary: $root\exe\ibkr-alert-app.exe"

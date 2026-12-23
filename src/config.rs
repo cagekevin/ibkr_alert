@@ -9,7 +9,8 @@
 //! - 人工标记不支持夜盘（config/overnight_disabled.txt）
 //!
 //! 一轮一读、一份快照，触发（sched.tick）与物化/判定（run_scan）共用同一份，不跨 tick 混用。
-//! 启动固定项（网关地址 / Discord 凭据 / state 路径 / 指标库）仍归 `lib.rs::AppConfig`。
+//! 启动固定项（网关地址 / Discord 凭据 / state 路径 / 指标库）也归本文件 `AppConfig`，
+//! 配置只有一个 owner。
 
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
@@ -17,6 +18,45 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 use crate::{api, ibkr, signal};
+
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+/// 启动固定配置（不热更）：网关、Discord 凭据、state 路径、告警阈值、指标库。
+/// 所有「改文件下一轮生效」的配置统一归 `HotConfig`。
+pub struct AppConfig {
+    pub ibkr: ibkr::Config,
+    pub discord_token: String,
+    pub discord_channel: String,
+    pub retention_days: i64,
+    pub state_path: PathBuf,
+    /// 连续推送失败告警阈值（PRD FR-5）。
+    pub fail_alert_n: u32,
+    /// 指标库（唯一真相源 signal.rs::builtin_indicators）。
+    pub indicators: signal::IndicatorConfig,
+}
+
+pub fn load_config() -> Result<AppConfig> {
+    let _ = dotenvy::from_path("config/.env");
+    let _ = dotenvy::dotenv();
+    let port: u16 = env_or("IBKR_PORT", "4002")
+        .parse()
+        .map_err(|e| anyhow!("bad IBKR_PORT: {e}"))?;
+    Ok(AppConfig {
+        ibkr: ibkr::Config {
+            host: env_or("IBKR_HOST", "127.0.0.1"),
+            port,
+            client_id: env_or("IBKR_CLIENT_ID", "7").parse().unwrap_or(7),
+        },
+        discord_token: env_or("DISCORD_TOKEN", ""),
+        discord_channel: env_or("DISCORD_CHANNEL_ID", ""),
+        retention_days: env_or("STATE_RETENTION_DAYS", "7").parse().unwrap_or(7),
+        state_path: PathBuf::from("data/state.json"),
+        fail_alert_n: env_or("DISCORD_FAIL_ALERT_N", "3").parse().unwrap_or(3),
+        indicators: signal::builtin_indicators(),
+    })
+}
 
 /// 5 份热更文件的路径集中一处，便于测试注入临时路径。
 #[derive(Debug, Clone)]

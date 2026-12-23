@@ -35,3 +35,6 @@ single-instance = "0.3.3"
 
 [profile.release]
 opt-level = 2
+
+[workspace]
+members = [".", "src-tauri"]

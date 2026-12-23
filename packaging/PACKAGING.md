@@ -51,7 +51,7 @@ ibkr_alert/
 ├── exe/       打包产物（Windows: ibkr-alert-app.exe / macOS: IBKR Alert.app）
 ├── data/      运行时文件统一目录：state.json、contracts.json、app.log.YYYY-MM-DD
 ├── config/    稳定配置（watchlist/periods/alerts/overnight_disabled，.env 除外）
-└── src-tauri/ Tauri 桌面入口（中间产物在 target/）
+└── src-tauri/ Tauri 桌面入口（workspace 成员，中间产物统一在根 target/）
 ```
 
 启动时 cwd 固定切到项目根。判据唯一（`src-tauri/src/main.rs::project_root`）：
