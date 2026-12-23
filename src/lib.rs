@@ -92,8 +92,7 @@ pub async fn run_resident(
             scheduler::Tick::Idle => continue,
             scheduler::Tick::Scan { groups } => {
                 let mut ctx = ScanCtx {
-                    pcfg: &hot.periods, tickers: &hot.watchlist, hot: &hot,
-                    client: &client, cfg: &cfg,
+                    hot: &hot, client: &client, cfg: &cfg,
                     st: &mut st, notifier: &notifier, push, mark, shared: &shared,
                 };
                 let outcome = run_scan(&groups, &mut ctx).await?;
@@ -106,8 +105,7 @@ pub async fn run_resident(
                     .collect();
                 info!("backfill: rescanning all active groups (dedup via state)");
                 let mut ctx = ScanCtx {
-                    pcfg: &hot.periods, tickers: &hot.watchlist, hot: &hot,
-                    client: &client, cfg: &cfg,
+                    hot: &hot, client: &client, cfg: &cfg,
                     st: &mut st, notifier: &notifier, push, mark, shared: &shared,
                 };
                 let outcome = run_scan(&groups, &mut ctx).await?;
